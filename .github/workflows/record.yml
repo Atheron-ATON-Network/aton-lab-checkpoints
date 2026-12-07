@@ -1,0 +1,28 @@
+# Every 15 minutes: read the Lab's newest certified checkpoint and commit it. No secret: the job's own token, this repo only.
+name: record checkpoints
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: record
+  cancel-in-progress: false
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: test
+        run: python3 -I tests/test_record.py -v
+      - name: read and record
+        run: python3 -I scripts/record.py .
+      - name: commit
+        run: |
+          git add checkpoints
+          if git diff --cached --quiet; then echo "no new checkpoint"; exit 0; fi
+          git -c user.name="aton-lab-checkpoints" -c user.email="aton-lab-checkpoints@users.noreply.github.com" \
+            commit -m "checkpoint $(python3 -I -c 'import json; print(json.load(open("checkpoints/28667/latest.json"))["height"])')"
+          git push
