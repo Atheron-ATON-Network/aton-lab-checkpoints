@@ -17,8 +17,12 @@ def item(h, receipts=None):
 
 class Explorer:
     """Serves /v1/checkpoints?before=&limit= newest first, like the live API; 'have' are the heights it holds."""
-    def __init__(self, have, receipts=None):
+    def __init__(self, have, receipts=None, anchors=None):
         self.have, self.receipts, self.calls = sorted(have), receipts or {}, 0
+        self.anchors = anchors  # None: the endpoint does not exist yet (404); else height -> the /anchor answer
+    def anchor(self, h):
+        if self.anchors is None: return None
+        return self.anchors.get(h, {"height": h, "status": "not_anchored", "reason": None, "notary_tx": None})
     def page(self, before, limit):
         self.calls += 1
         hs = [h for h in self.have if before is None or h < before][::-1][:limit]
@@ -28,9 +32,10 @@ class T(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(); self.c = os.path.join(self.d, "checkpoints", "28667")
         record.NOTARY_FROM = record.BASE_FROM = 0  # both legs live from the start, unless a test says otherwise
+        record.BASE_ANCHOR = None  # v6's Base reader is tested in test_base.py
     def run_with(self, st, ex, pages=30):
         out = io.StringIO()
-        rc = record.run(self.d, lambda: st, now=lambda: "2026-12-08T05:30:00Z", out=out, page=ex.page, max_pages=pages)
+        rc = record.run(self.d, lambda: st, now=lambda: "2026-12-08T05:30:00Z", out=out, page=ex.page, max_pages=pages, anchor=ex.anchor)
         return rc, out.getvalue()
     def lines(self, name=None):
         rows = []
@@ -133,6 +138,116 @@ class T(unittest.TestCase):
         self.assertEqual(rows[101]["base_anchor_tx"], "not anchored yet"); self.assertEqual(rows[101]["notary_tx"], "not anchored yet")
         self.assertEqual(rows[102]["base_anchor_tx"], "pending"); self.assertEqual(rows[102]["notary_tx"], "not anchored yet")
         self.assertEqual(self.read("pending.json"), [102, 103])
+    # chain-explorer #68: the per-height /v1/checkpoints/<h>/anchor, the notary proof verified by the explorer
+    def test_an_anchored_checkpoint_gets_its_verified_notary_tx(self):
+        self.seed(100)
+        tx = "0x" + "ab" * 32
+        self.run_with(status(102), Explorer(range(1, 103), anchors={101: {"height": 101, "status": "anchored", "notary_tx": tx, "anchored_at": 1796750000}}))
+        rows = {x["height"]: x for x in self.lines()}
+        self.assertEqual(rows[101]["notary_tx"], tx); self.assertEqual(rows[101]["notary_anchored_at"], 1796750000)
+        self.assertEqual(rows[102]["notary_tx"], "pending")
+    def test_a_proof_that_does_not_verify_stays_pending_and_is_logged(self):
+        record.NOTARY_FROM = None  # even before the leg's start is pinned: a proof exists, so it is tracked
+        self.seed(100)
+        self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "does_not_verify", "reason": "another block", "notary_tx": "0x" + "ab" * 32}}))
+        r = self.lines()[0]
+        self.assertEqual(r["notary_tx"], "pending", "never written for good on one read")
+        self.assertEqual([(x["height"], x["leg"], x["reason"]) for x in self.read("failures.jsonl")], [(101, "notary", "another block")])
+        self.assertEqual(self.read("pending.json"), [101])
+    def test_does_not_verify_then_anchored_ends_anchored_with_one_failure_line(self):
+        record.BASE_FROM = None  # only the notary leg is live
+        self.seed(100)
+        dnv = {101: {"height": 101, "status": "does_not_verify", "reason": "index lag", "notary_tx": None}}
+        self.run_with(status(101), Explorer(range(1, 102), anchors=dnv))
+        tx = "0x" + "ef" * 32
+        self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": tx, "anchored_at": 2}}))
+        self.assertEqual([(x["height"], x["notary_tx"]) for x in self.read("receipts.jsonl")], [(101, tx)])
+        self.assertEqual(len(self.read("failures.jsonl")), 1)
+        self.assertEqual(self.lines()[0]["notary_tx"], "pending", "the history line is never rewritten")
+    def test_does_not_verify_past_48_hours_is_written_final(self):
+        record.BASE_FROM = None
+        self.seed(100)
+        dnv = {101: {"height": 101, "status": "does_not_verify", "reason": "posted by someone else", "notary_tx": None}}
+        self.run_with(status(101), Explorer(range(1, 102), anchors=dnv))
+        later = io.StringIO()
+        record.run(self.d, lambda: status(101), now=lambda: "2026-12-12T00:00:00Z", out=later, page=Explorer(range(1, 102), anchors=dnv).page,
+                   anchor=Explorer(range(1, 102), anchors=dnv).anchor)
+        fin = self.read("receipts.jsonl")
+        self.assertEqual([(x["height"], x["notary_tx"], x.get("final")) for x in fin], [(101, "does not verify: posted by someone else", True)])
+        self.assertEqual(self.read("pending.json"), [])
+    def test_a_429_is_retried_once_and_any_other_failure_leaves_the_height_pending(self):
+        import urllib.error
+        calls, slept = [], []
+        def fake_get(url, body=None):
+            calls.append(url)
+            if len(calls) == 1: raise urllib.error.HTTPError(url, 429, "busy", {"Retry-After": "2"}, None)
+            return {"height": 101, "status": "anchored", "notary_tx": "0x" + "12" * 32, "anchored_at": 3}
+        old = record._get; record._get = fake_get
+        try:
+            a = record.anchor(101, sleep=slept.append)
+            self.assertEqual((a["status"], slept), ("anchored", [2]))
+            record._get = lambda url, body=None: (_ for _ in ()).throw(urllib.error.HTTPError(url, 502, "bad", {}, None))
+            self.assertEqual(record.anchor(102, sleep=slept.append)["status"], "unread")
+        finally:
+            record._get = old
+        self.seed(100)
+        ex = Explorer(range(1, 102)); ex.anchor = lambda h: {"status": "unread", "reason": "HTTP 502"}
+        rc, o = self.run_with(status(101), ex)
+        self.assertEqual(rc, 0, o); self.assertEqual(self.lines()[0]["notary_tx"], "pending"); self.assertEqual(self.read("pending.json"), [101])
+    def test_an_anchored_answer_records_what_the_explorer_did_not_check(self):
+        self.seed(100)
+        self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": "0x" + "ab" * 32, "anchored_at": 1, "not_checked": "the certificate hash"}}))
+        self.assertEqual(self.lines()[0]["notary_not_checked"], "the certificate hash")
+    def test_no_anchor_endpoint_yet_keeps_the_list_behaviour(self):
+        self.seed(100)
+        self.run_with(status(101), Explorer(range(1, 102)))
+        self.assertEqual(self.lines()[0]["notary_tx"], "pending")
+    def test_a_malformed_anchored_tx_stops_the_run(self):
+        self.seed(100)
+        rc, o = self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": "0x12"}}))
+        self.assertNotEqual(rc, 0); self.assertIn("STOP", o); self.assertEqual(self.lines(), [])
+    def test_a_pending_checkpoint_is_filled_from_the_anchor_endpoint(self):
+        record.BASE_FROM = None  # only the notary leg is live
+        self.seed(100)
+        self.run_with(status(101), Explorer(range(1, 102), anchors={}))
+        self.assertEqual(self.read("pending.json"), [101])
+        tx = "0x" + "cd" * 32
+        self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": tx, "anchored_at": 1}}))
+        self.assertEqual([(x["height"], x["notary_tx"]) for x in self.read("receipts.jsonl")], [(101, tx)])
+        self.assertEqual(self.read("pending.json"), [])
+    # the explorer's index holes (read live 8 Dec: 55964..55997, 57844..57883): re-read for 48 h, filled heights recorded late
+    def test_a_hole_the_explorer_re_indexes_is_recorded_late_and_closes(self):
+        self.seed(100)
+        holes = [h for h in range(1, 121) if not 104 <= h <= 110]
+        self.run_with(status(120), Explorer(holes))
+        self.assertEqual(self.read("open_gaps.json"), [{"from": 104, "to": 110, "seen_at": "2026-12-08T05:30:00Z"}])
+        self.run_with(status(120), Explorer(range(1, 121)))
+        late = [x for x in self.lines() if x.get("late")]
+        self.assertEqual([x["height"] for x in late], list(range(104, 111)))
+        self.assertEqual(self.read("open_gaps.json"), [])
+    def test_a_partly_re_indexed_hole_keeps_its_remainder_open(self):
+        self.seed(100)
+        self.run_with(status(120), Explorer([h for h in range(1, 121) if not 104 <= h <= 110]))
+        self.run_with(status(120), Explorer([h for h in range(1, 121) if not 107 <= h <= 110]))
+        self.assertEqual([x["height"] for x in self.lines() if x.get("late")], [104, 105, 106])
+        self.assertEqual(self.read("open_gaps.json"), [{"from": 107, "to": 110, "seen_at": "2026-12-08T05:30:00Z"}])
+    def test_an_open_gap_is_dropped_after_48_hours(self):
+        self.seed(100)
+        self.run_with(status(120), Explorer([h for h in range(1, 121) if not 104 <= h <= 110]))
+        out = io.StringIO(); ex = Explorer(range(1, 121))
+        record.run(self.d, lambda: status(120), now=lambda: "2026-12-12T00:00:00Z", out=out, page=ex.page, anchor=ex.anchor)
+        self.assertEqual(self.read("open_gaps.json"), [])
+        self.assertEqual([x for x in self.lines() if x.get("late")], [], "past the window: not re-read")
+    def test_the_first_v5_run_seeds_open_gaps_from_recent_gaps_jsonl(self):
+        self.seed(100)
+        with open(os.path.join(self.c, "gaps.jsonl"), "w") as fh:
+            fh.write(json.dumps({"from": 60, "to": 62, "seen_at": "2026-12-08T04:00:00Z"}) + "\n")
+            fh.write(json.dumps({"from": 10, "to": 12, "seen_at": "2026-12-01T00:00:00Z"}) + "\n")
+        self.run_with(status(100), Explorer(range(1, 101)))
+        self.assertEqual([x["height"] for x in self.lines() if x.get("late")], [60, 61, 62])
+        self.assertEqual(self.read("open_gaps.json"), [])
+        self.run_with(status(100), Explorer(range(1, 101)))
+        self.assertEqual([x["height"] for x in self.lines() if x.get("late")], [60, 61, 62], "a rerun records them once")
     def test_not_verify_or_not_anchored_refused(self):
         for k, v in (("mode", "shadow"), ("anchored", False)):
             st = status(100); st["finalized"][k] = v
