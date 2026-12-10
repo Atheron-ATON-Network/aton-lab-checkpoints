@@ -17,7 +17,8 @@ Each run:
     base_cursor.json; each event is kept only if Base's own idOf(height) equals its checkpointId (else failures.jsonl),
     appended once to base_anchors.jsonl, and fills that height's base_anchor_tx and base_block.
 The very first run (no latest.json) records the newest checkpoint only. Standard library only; no secret is read.
-  python3 scripts/record.py [repo dir]   (env ATON_LAB_RPC, ATON_EXPLORER_API, ATON_BASE_RPCS)
+  python3 scripts/record.py [repo dir]   (env ATON_LAB_RPC, ATON_EXPLORER_API, ATON_BASE_RPCS; the legs' settings from
+  repo variables or, v6.2, anchors.json at the repo's root)
 """
 import datetime, json, os, sys, urllib.error, urllib.parse, urllib.request
 
@@ -237,7 +238,37 @@ def _with_base(it, known):
     k = known.get(str(it.get("height")))
     return dict(it, base_anchor_tx=k["base_anchor_tx"], base_block=k["base_block"]) if k else it
 
+CONFIG = {  # anchors.json key -> (env, the module setting, its check)
+    "notary_from": ("ATON_NOTARY_FROM", "NOTARY_FROM", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+    "base_from": ("ATON_BASE_FROM", "BASE_FROM", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+    "base_anchor": ("ATON_BASE_ANCHOR", "BASE_ANCHOR", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                    and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "base_anchor_from_block": ("ATON_BASE_ANCHOR_FROM_BLOCK", "BASE_ANCHOR_FROM_BLOCK",
+                               lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+}
+
+def _settings(repo):
+    """v6.2: anchors.json, committed at the repo's root, sets each leg's start and the Base contract when no repo variable
+    does (a variable always wins), so going live is a reviewed commit. Returns why it is refused, or None."""
+    p = os.path.join(repo, "anchors.json")
+    if not os.path.exists(p): return None
+    try:
+        with open(p) as fh: cfg = json.load(fh)
+    except ValueError as e:
+        return "anchors.json is not JSON (%s)" % e
+    if not isinstance(cfg, dict): return "anchors.json is not an object"
+    for k, v in cfg.items():
+        if k not in CONFIG: return "anchors.json names %r, not one of %s" % (k, ", ".join(CONFIG))
+        if not CONFIG[k][2](v): return "anchors.json %s is %r" % (k, v)
+    for k, v in cfg.items():
+        env, name, _ = CONFIG[k]
+        if not os.environ.get(env): globals()[name] = v.lower() if isinstance(v, str) else v
+    return None
+
 def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None):
+    bad = _settings(repo)
+    if bad:
+        print("STOP: " + bad + "; nothing written", file=out); return 5
     s = fetch(); f = s.get("finalized") or {}
     why = None
     if s.get("chainId") != CHAIN_ID: why = "chain id %r, not %d" % (s.get("chainId"), CHAIN_ID)
