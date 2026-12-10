@@ -9,7 +9,30 @@ Every 15 minutes this repo records **every** certified finality checkpoint of th
 - `checkpoints/28667/pending.json`: the heights still waiting for a receipt (kept 48 hours)
 - `checkpoints/28667/gaps.jsonl`: any height the explorer did not list (never skipped silently)
 - `checkpoints/28667/latest.json`: the newest recorded checkpoint
+- `checkpoints/28667/open_gaps.json`: holes in the explorer's list from the last 48 hours, re-read every run; any height the
+  explorer lists later is recorded then, marked `"late": true`
+- `checkpoints/28667/failures.jsonl`: each read where the explorer could NOT verify an anchor proof (`does_not_verify`, with
+  its reason). Such a receipt stays `"pending"` and is re-read for 48 hours (the explorer can be wrong for a while); only if it
+  still does not verify after that is `"does not verify: <reason>"` written, in `receipts.jsonl`, marked final
 - `checkpoints/28667/cursor.json`: how far the list has been read (it moves past a hole, which `gaps.jsonl` records)
+
+The ATON notary receipt comes from `https://explorer-api.aton-chain.com/v1/checkpoints/<height>/anchor`, where the explorer
+verifies the Notary's proof against the chain it holds (`notary_tx`, and `notary_anchored_at`).
+
+The Base receipt is read from **Base itself**, not the explorer: the `AtonAnchor` contract (repo variable
+`ATON_BASE_ANCHOR`; source in atheron-one-contracts `dao/src/anchor/AtonAnchor.sol`) emits
+`Anchored(uint64 indexed height, bytes32 indexed checkpointId, bytes32 atonNotaryTx)` once per height. Each run reads those
+events (`eth_getLogs` in 100-block windows from TWO public Base RPCs whose answers must be equal, else the window waits) up to Base's finalized block, from the contract's deploy block
+(`ATON_BASE_ANCHOR_FROM_BLOCK`) on, and keeps an event only if the contract's own `idOf(height)`, read from the second RPC, equals its
+`checkpointId` (else a `"leg": "base"` line in `failures.jsonl`). Files:
+
+- `checkpoints/28667/base_anchors.jsonl`: every Base anchor once (`height`, `base_checkpoint_id`, `aton_notary_tx`,
+  `base_anchor_tx`, `base_block`, `base_log_index`), the full history from the deploy on
+- `checkpoints/28667/base_cursor.json`: the last Base block read; `base_known.json`: Base answers kept for heights not yet
+  recorded or still pending
+
+`base_checkpoint_id` is the checkpoint record's leaf (SHA-256 over the 133-byte record), not the explorer's `id`.
+Check one yourself: `cast call <ATON_BASE_ANCHOR> "idOf(uint64)(bytes32)" <height> --rpc-url https://mainnet.base.org`.
 
 A receipt reads `"not anchored yet"` for a checkpoint below its leg's first anchored height (`ATON_NOTARY_FROM`,
 `ATON_BASE_FROM`, set when each leg goes live), and `"pending"` from that height until it is served.

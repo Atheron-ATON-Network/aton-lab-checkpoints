@@ -10,11 +10,16 @@ Each run:
     if a page holds the node's finalized height, the explorer's id there must equal the node's, else STOP;
  3. each line carries notary_tx, base_anchor_tx and base_block, or "pending"; a pending height is re-read for 48 hours
     and its receipts, when they land, are appended to receipts.jsonl (history lines are never rewritten);
- 4. a hole in the explorer's list is written to gaps.jsonl, never skipped silently.
+ 4. a hole in the explorer's list is written to gaps.jsonl, never skipped silently;
+ 5. (v6) the Base leg is read from Base ITSELF, not the explorer: the AtonAnchor contract's (env ATON_BASE_ANCHOR)
+    Anchored(height, checkpointId, atonNotaryTx) events, by eth_getLogs over TWO public Base RPCs that must agree, up to
+    Base's finalized block, from the contract's deploy block (env ATON_BASE_ANCHOR_FROM_BLOCK) on the first run, then from
+    base_cursor.json; each event is kept only if Base's own idOf(height) equals its checkpointId (else failures.jsonl),
+    appended once to base_anchors.jsonl, and fills that height's base_anchor_tx and base_block.
 The very first run (no latest.json) records the newest checkpoint only. Standard library only; no secret is read.
-  python3 scripts/record.py [repo dir]   (env ATON_LAB_RPC, ATON_EXPLORER_API)
+  python3 scripts/record.py [repo dir]   (env ATON_LAB_RPC, ATON_EXPLORER_API, ATON_BASE_RPCS)
 """
-import datetime, json, os, sys, urllib.parse, urllib.request
+import datetime, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 CHAIN_ID = 28667
 GENESIS = "0x26ccba764189b6c3764f13671fd6824e13e5d34c3faac54e801c99746a4822f2"
@@ -28,9 +33,23 @@ PAGE = 100
 NOTARY_FROM = int(os.environ["ATON_NOTARY_FROM"]) if os.environ.get("ATON_NOTARY_FROM") else None
 BASE_FROM = int(os.environ["ATON_BASE_FROM"]) if os.environ.get("ATON_BASE_FROM") else None
 NOT_YET = "not anchored yet"
+PENDING_MARK = "\x00pending"  # a leg kept pending whatever its start (a does_not_verify read, or an unread answer)
 MAX_PAGES = 30
 BACKFILL_PAGES = 10
+BACKFILL_ANCHORS = 100
+GAP_PAGES = 10  # explorer pages a run spends re-reading open gaps (heights the explorer may re-index), oldest gap first  # per-height anchor reads for pending checkpoints, oldest first, per run
 PENDING_FOR_S = 48 * 3600
+# v6, the Base leg: AtonAnchor (atheron-one-contracts dao/src/anchor/AtonAnchor.sol) on Base 8453, set by repo variables
+# once deployed; public RPCs only, tried in order per call
+BASE_ANCHOR = os.environ.get("ATON_BASE_ANCHOR", "").strip().lower() or None
+BASE_ANCHOR_FROM_BLOCK = int(os.environ["ATON_BASE_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_BASE_ANCHOR_FROM_BLOCK") else None
+BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
+BASE_CHAIN = "0x2105"  # 8453
+ANCHORED_TOPIC = "0xba6fa5dea6400fd3f16d05cd937a297f64cef648be1045ecd472456d19d0e3f7"  # keccak256("Anchored(uint64,bytes32,bytes32)")
+ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
+BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
+BASE_CALLS = 60  # windows a run: 6,000 blocks (~3.3 h of Base per 15-min run), the rest next run
+BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
 def _get(url, body=None):
     h = {"user-agent": "aton-lab-checkpoints"}
@@ -40,6 +59,104 @@ def _get(url, body=None):
 
 def fetch():
     return _get(RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "aton_status", "params": []}).encode())["result"]
+
+def anchor(h, sleep=None):
+    """chain-explorer #68: /v1/checkpoints/<h>/anchor, the notary proof VERIFIED by the explorer; None before it exists.
+    A 429 waits Retry-After (at most 30 s) and retries once; any other failure answers {'status': 'unread'}, so THAT
+    height stays pending and the run goes on (the reviewer 19:14Z LOW)."""
+    import time
+    sleep = sleep or time.sleep
+    for attempt in (1, 2):
+        try:
+            return _get(API + "/v1/checkpoints/%d/anchor" % h)
+        except urllib.error.HTTPError as e:
+            if e.code == 404: return None
+            if e.code == 429 and attempt == 1:
+                try: wait = min(30, max(1, int(e.headers.get("Retry-After", "5"))))
+                except (TypeError, ValueError): wait = 5
+                sleep(wait); continue
+            return {"status": "unread", "reason": "HTTP %d" % e.code}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            return {"status": "unread", "reason": type(e).__name__}
+    return {"status": "unread", "reason": "HTTP 429 twice"}
+
+class BaseUnread(Exception):
+    pass
+
+def _rpc(u, method, params):
+    """One JSON-RPC call to ONE Base RPC; BaseUnread if it does not answer."""
+    try:
+        r = _get(u, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise BaseUnread("%s %s" % (u, type(e).__name__))
+    if "result" not in r: raise BaseUnread("%s error %s" % (u, str(r.get("error"))[:80]))
+    return r["result"]
+
+def base_rpcs():
+    """The public Base RPCs, each a callable (method, params) -> result."""
+    return [lambda m, p, u=u: _rpc(u, m, p) for u in BASE_RPCS]
+
+def _hex32(v):
+    return isinstance(v, str) and len(v) == 66 and v.startswith("0x") and all(c in "0123456789abcdef" for c in v[2:].lower())
+
+def _logs(rpc, lo, hi):
+    """The window's Anchored logs from one RPC, each as its fields (sorted), for comparing two RPCs' answers."""
+    out = []
+    for lg in rpc("eth_getLogs", [{"address": BASE_ANCHOR, "topics": [ANCHORED_TOPIC], "fromBlock": hex(lo), "toBlock": hex(hi)}]):
+        t = [str(x).lower() for x in (lg.get("topics") or [])]
+        if str(lg.get("address", "")).lower() != BASE_ANCHOR or not t or t[0] != ANCHORED_TOPIC or lg.get("removed"): continue
+        out.append((tuple(t), str(lg.get("data", "")).lower(), str(lg.get("transactionHash", "")).lower(),
+                    str(lg.get("blockNumber", "")), str(lg.get("logIndex", "0x0"))))
+    return sorted(out)
+
+def read_base(rpcs, cursor, at):
+    """Anchored events from Base up to its finalized block: (events, failures, new cursor block or None, note).
+    TWO public RPCs (the first two that answer as Base) must agree, so one wrong or hostile RPC cannot write the repo
+    (the reviewer 16:15Z MEDIUM): the finalized block is the lower of theirs, each window's logs must be EQUAL from both,
+    and idOf is re-checked on the SECOND, never on the RPC the logs came from alone. A window is all or nothing; an
+    unreadable or disputed window ends the reading there, keeping the windows already read."""
+    if BASE_ANCHOR is None: return [], [], None, ""
+    ok, wrong = [], 0
+    for r in rpcs:
+        try:
+            if r("eth_chainId", []) != BASE_CHAIN: wrong += 1; continue
+            t = int(r("eth_getBlockByNumber", ["finalized", False])["number"], 16)
+            # it must serve eth_getLogs too (mainnet.base.org answers 429 to it from here)
+            r("eth_getLogs", [{"address": BASE_ANCHOR, "topics": [ANCHORED_TOPIC], "fromBlock": hex(t), "toBlock": hex(t)}])
+            ok.append((r, t))
+        except (BaseUnread, KeyError, TypeError, ValueError):
+            continue
+        if len(ok) == 2: break
+    if len(ok) < 2:
+        return [], [], None, "; Base unread: fewer than two RPCs answered as Base (%d not Base), its cursor kept" % wrong
+    (a, ta), (b, tb) = ok
+    top = min(ta, tb)
+    lo = cursor + 1 if cursor is not None else BASE_ANCHOR_FROM_BLOCK
+    if lo is None: return [], [], None, "; Base leg skipped: no ATON_BASE_ANCHOR_FROM_BLOCK"
+    evs, fails, done, note = [], [], None, ""
+    for _ in range(BASE_CALLS):
+        if lo > top or len(evs) >= BASE_EVENTS: break
+        hi = min(lo + BASE_SPAN - 1, top)
+        try:
+            la = _logs(a, lo, hi)
+            if la != _logs(b, lo, hi):
+                note = "; Base window %d-%d DISPUTED: two RPCs gave different logs, its cursor kept" % (lo, hi); break
+            got, bad = [], []
+            for t, data, tx, blk, li in la:
+                if len(t) != 3 or not all(map(_hex32, t[1:])) or not _hex32(data) or not _hex32(tx):
+                    bad.append({"height": int(t[1], 16) if len(t) > 1 and _hex32(t[1]) else None, "leg": "base",
+                                "reason": "a malformed Anchored log", "base_anchor_tx": tx, "seen_at": at}); continue
+                h, leaf = int(t[1], 16), t[2]
+                stored = str(b("eth_call", [{"to": BASE_ANCHOR, "data": ID_OF + "%064x" % h}, "finalized"])).lower()
+                if stored != leaf:
+                    bad.append({"height": h, "leg": "base", "reason": "Base idOf(%d) is %s, the event says %s" % (h, stored, leaf),
+                                "base_anchor_tx": tx, "seen_at": at}); continue
+                got.append({"height": h, "base_checkpoint_id": leaf, "aton_notary_tx": data, "base_anchor_tx": tx,
+                            "base_block": int(blk, 16), "base_log_index": int(li, 16), "read_at": at})
+        except (BaseUnread, KeyError, TypeError, ValueError) as e:
+            note = "; Base unread at block %d (%s)" % (lo, e); break
+        evs += got; fails += bad; done, lo = hi, hi + 1
+    return evs, fails, done, note
 
 def page(before, limit):
     q = {"limit": limit}
@@ -60,12 +177,33 @@ def _shape(k, v):
         raise BadReceipt("%s %r" % (k, v))
     return v
 
+def _merge(it, a):
+    """The list item with the anchor answer folded in: 'anchored' gives notary_tx (+ anchored_at); 'does_not_verify'
+    gives the words, never a tx; other legs' fields (Base) are taken from either source by their names."""
+    it = dict(it)
+    if a:
+        st = a.get("status")
+        if st == "anchored":
+            it["notary_tx"] = a.get("notary_tx"); it["notary_anchored_at"] = a.get("anchored_at")
+            if a.get("not_checked"): it["notary_not_checked"] = a["not_checked"]
+        elif st == "does_not_verify":
+            # NOT FINAL (the reviewer 19:14Z MEDIUM): the explorer can be wrong for a while (an index lag); the leg stays
+            # pending, each such read goes to failures.jsonl, and only a read still saying so after 48 h is written
+            it["notary_tx"] = PENDING_MARK; it["_notary_fail"] = a.get("reason") or "no reason given"
+        elif st == "unread":
+            it["notary_tx"] = PENDING_MARK
+        for k in ("base_anchor_tx", "base_block"):
+            if a.get(k) not in (None, ""): it[k] = a[k]
+    return it
+
 def _receipts(it):
     h, out = it.get("height"), {}
     for k in RECEIPTS:
         start = NOTARY_FROM if k == "notary_tx" else BASE_FROM
         v = it.get(k)
-        if v not in (None, ""): out[k] = _shape(k, v)
+        if v == PENDING_MARK: out[k] = "pending"
+        elif isinstance(v, str) and v.startswith("does not verify"): out[k] = v
+        elif v not in (None, ""): out[k] = _shape(k, v)
         elif start is None or not isinstance(h, int) or h < start: out[k] = NOT_YET
         else: out[k] = "pending"
     return out
@@ -73,6 +211,8 @@ def _receipts(it):
 def _row(it, read_at):
     r = {k: it[k] for k in KEEP if k in it}
     r.update(_receipts(it)); r.update({"chainId": CHAIN_ID, "read_at": read_at})
+    if isinstance(it.get("notary_anchored_at"), int): r["notary_anchored_at"] = it["notary_anchored_at"]
+    if isinstance(it.get("notary_not_checked"), str): r["notary_not_checked"] = it["notary_not_checked"]
     return r
 
 def _load(p, default):
@@ -92,7 +232,12 @@ def _day(r):
     t = r.get("recorded_time")
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d") if isinstance(t, int) else r["read_at"][:10]
 
-def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES):
+def _with_base(it, known):
+    """Base's own answer wins over anything the explorer served for the Base leg."""
+    k = known.get(str(it.get("height")))
+    return dict(it, base_anchor_tx=k["base_anchor_tx"], base_block=k["base_block"]) if k else it
+
+def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None):
     s = fetch(); f = s.get("finalized") or {}
     why = None
     if s.get("chainId") != CHAIN_ID: why = "chain id %r, not %d" % (s.get("chainId"), CHAIN_ID)
@@ -139,17 +284,53 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     for a, b in spans:
         if gaps and a <= gaps[-1]["to"] + 1: gaps[-1]["to"] = max(gaps[-1]["to"], b)
         else: gaps.append({"from": a, "to": b, "seen_at": at})
+    # 2b. open gaps (the explorer's index holes, kept 48 h): re-read; any height it now lists is recorded, marked late
+    og_p = os.path.join(d, "open_gaps.json")
+    if os.path.exists(og_p): open_gaps = _load(og_p, [])
+    else:
+        open_gaps = []
+        gp = os.path.join(d, "gaps.jsonl")
+        if os.path.exists(gp):
+            with open(gp) as fh:
+                open_gaps = [g for g in (json.loads(l) for l in fh if l.strip()) if _age_s(g["seen_at"], at) < PENDING_FOR_S]
+    late, kept, spent = [], [], 0
+    for g in sorted(open_gaps, key=lambda g: g["from"]):
+        if _age_s(g["seen_at"], at) >= PENDING_FOR_S: continue
+        if spent >= GAP_PAGES: kept.append(g); continue
+        found, before = {}, g["to"] + 1
+        while before > g["from"] and spent < GAP_PAGES:
+            got = page(before, PAGE); spent += 1
+            for x in got:
+                if g["from"] <= x["height"] <= g["to"]: found[x["height"]] = x
+            if not got or min(x["height"] for x in got) <= g["from"]: break
+            before = min(x["height"] for x in got)
+        late += [dict(found[h], late=True) for h in sorted(found)]
+        run_from = None
+        for h in range(g["from"], g["to"] + 2):
+            if h <= g["to"] and h not in found:
+                if run_from is None: run_from = h
+            elif run_from is not None:
+                kept.append({"from": run_from, "to": h - 1, "seen_at": g["seen_at"]}); run_from = None
+    kept += [g for g in gaps]
+    # 2c. the Base leg from Base itself; base_known.json holds Base answers for heights not recorded or still pending
+    bcur_p, bk_p = os.path.join(d, "base_cursor.json"), os.path.join(d, "base_known.json")
+    bevs, bfails, bdone, bnote = read_base(base_rpcs() if base is None else base, (_load(bcur_p, None) or {}).get("block"), at)
+    known = _load(bk_p, {})
+    for e in bevs: known[str(e["height"])] = {"base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"]}
     try:
+        items = [_with_base(_merge(it, anchor(it["height"])), known) for it in items]
+        late = [_with_base(_merge(it, anchor(it["height"])), known) for it in late]
         rows = [_row(it, at) for it in items]
+        late_rows = [dict(_row(it, at), late=True) for it in late]
     except BadReceipt as e:
         print("STOP: a malformed receipt from the explorer (%s); nothing written" % e, file=out); return 4
     by_day = {}
-    for r in rows: by_day.setdefault(_day(r), []).append(r)
+    for r in rows + late_rows: by_day.setdefault(_day(r), []).append(r)
     for day, rs in sorted(by_day.items()): _append(os.path.join(d, day + ".jsonl"), rs)
     _append(os.path.join(d, "gaps.jsonl"), gaps)
     pending = _load(pend_p, [])
     # 3. back-fill: re-read pending heights (newest first pages cover them), keep only those still under 48 h
-    filled, still = [], []
+    filled, still, fail_reads = [], [], []
     if pending:
         # oldest first (anchors land in height order), at most BACKFILL_PAGES windows a run; the rest stay pending
         want, seen, done = set(pending), {}, 0
@@ -158,24 +339,45 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
             if done >= BACKFILL_PAGES: break
             for x in page(h + PAGE, PAGE): seen[x["height"]] = x
             done += 1
+        for h in sorted(pending)[:BACKFILL_ANCHORS]:
+            if h in seen: seen[h] = _merge(seen[h], anchor(h))
+        for h in seen: seen[h] = _with_base(seen[h], known)
         for h in sorted(want):
             x = seen.get(h)
             try:
                 rx = _receipts(x) if x else None
             except BadReceipt as e:
                 print("STOP: a malformed receipt from the explorer (%s); nothing written" % e, file=out); return 4
+            if x and x.get("_notary_fail"):
+                fail_reads.append({"height": h, "leg": "notary", "reason": x["_notary_fail"], "seen_at": at})
+                if isinstance(x.get("recorded_time"), int) and not _age_ok(x["recorded_time"], at):
+                    rx = dict(rx, notary_tx="does not verify: %s" % x["_notary_fail"])
+                    filled.append(dict(height=h, filled_at=at, final=True, **rx)); continue
             if rx and all(v != "pending" for v in rx.values()):
                 filled.append(dict(height=h, filled_at=at, **rx))
             elif x is None or not isinstance(x.get("recorded_time"), int) or _age_ok(x["recorded_time"], at):
                 still.append(h)
     _append(os.path.join(d, "receipts.jsonl"), filled)
-    still += [r["height"] for r in rows if any(r[k] == "pending" for k in RECEIPTS)]
+    fails = [{"height": it["height"], "leg": "notary", "reason": it["_notary_fail"], "seen_at": at} for it in items + late if it.get("_notary_fail")]
+    _append(os.path.join(d, "failures.jsonl"), fails + fail_reads + bfails)
+    _append(os.path.join(d, "base_anchors.jsonl"), bevs)
+    still += [r["height"] for r in rows + late_rows if any(r[k] == "pending" for k in RECEIPTS)]
+    _write(og_p, kept)  # always: once seeded from gaps.jsonl, a rerun must never seed (and record late) again
     _write(pend_p, sorted(set(still)))
     if rows: _write(latest_p, rows[-1])
+    if BASE_ANCHOR is not None:
+        newest_h = last if latest is not None else rows[-1]["height"]
+        _write(bk_p, {k: v for k, v in known.items() if int(k) in set(still) or int(k) > newest_h})
+        if bdone is not None: _write(bcur_p, {"block": bdone})
     if latest is not None or rows: _write(cur_p, {"height": last if latest is not None else rows[-1]["height"]})
-    print("recorded %d checkpoint(s) up to %s, %d receipt(s) filled, %d pending, %d gap(s)" %
-          (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(filled), len(set(still)), len(gaps)), file=out)
+    print("recorded %d checkpoint(s) up to %s, %d late from re-read gaps, %d receipt(s) filled, %d pending, %d new gap(s), %d gap(s) open, %d Base anchor(s) read%s" %
+          (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(late_rows), len(filled), len(set(still)), len(gaps), len(kept),
+           len(bevs), bnote), file=out)
     return 0
+
+def _age_s(stamp, at):
+    f = lambda x: datetime.datetime.strptime(x, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    return f(at) - f(stamp)
 
 def _age_ok(recorded_time, at):
     t = datetime.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
