@@ -68,7 +68,7 @@ class T(unittest.TestCase):
         led = self.read("base_anchors.jsonl")
         self.assertEqual([(x["height"], x["base_checkpoint_id"], x["aton_notary_tx"], x["base_anchor_tx"]) for x in led],
                          [(h, leaf(h), ntx(h), btx(h)) for h in range(101, 106)])
-        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 500})
+        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 500, "height": 105})
         self.assertIn("5 Base anchor(s)", o)
 
     def test_backfill_from_the_deploy_block_in_windows_and_never_twice(self):
@@ -86,7 +86,7 @@ class T(unittest.TestCase):
         fin = DEPLOY + 5 * record.BASE_SPAN
         b = Base([(DEPLOY + 1, 101), (fin, 102)], fin)
         self.go(102, b)
-        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 2 * record.BASE_SPAN - 1})
+        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 2 * record.BASE_SPAN - 1, "height": 101})
         self.assertEqual([x["height"] for x in self.read("base_anchors.jsonl")], [101])
         record.BASE_CALLS = 25; self.go(102, Base(b.events, fin))
         self.assertEqual([x["height"] for x in self.read("base_anchors.jsonl")], [101, 102])
@@ -97,7 +97,7 @@ class T(unittest.TestCase):
         b = Base([(DEPLOY + 1, 101), (DEPLOY + 2, 102), (DEPLOY + record.BASE_SPAN, 103)], DEPLOY + 3 * record.BASE_SPAN)
         self.go(103, b)
         self.assertEqual([x["height"] for x in self.read("base_anchors.jsonl")], [101, 102])
-        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + record.BASE_SPAN - 1})
+        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + record.BASE_SPAN - 1, "height": 102})
         record.BASE_EVENTS = 400
 
     def test_an_event_idOf_does_not_confirm_is_a_failure_never_anchored(self):
@@ -126,7 +126,7 @@ class T(unittest.TestCase):
         self.go(102, b)
         self.go(104, Base(b.events, DEPLOY + 20))
         self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()},
-                         {101: btx(101), 102: "pending", 103: "pending", 104: btx(104)})
+                         {101: btx(101), 102: btx(104), 103: btx(104), 104: btx(104)})  # v6.3: 104 covers (101, 104]
 
     def test_base_known_while_notary_pending_lands_in_receipts_with_the_notary_tx(self):
         record.NOTARY_FROM = 101
@@ -175,7 +175,31 @@ class T(unittest.TestCase):
 
     def test_the_finalized_block_is_the_lower_of_the_two(self):
         self.go(101, [Base([(DEPLOY + 1, 101)], DEPLOY + 900), Base([(DEPLOY + 1, 101)], DEPLOY + 50)])
-        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 50})
+        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 50, "height": 101})
+
+    def test_one_base_event_covers_every_height_since_the_last(self):
+        # Shawn 11:19Z (2): one Base tx every 30 min anchors the root over everything since the previous Base anchor
+        b = Base([(DEPLOY + 1, 103), (DEPLOY + 2, 106)], DEPLOY + 9)
+        rc, o = self.go(107, b)
+        self.assertEqual(rc, 0, o)
+        self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()},
+                         {101: btx(103), 102: btx(103), 103: btx(103), 104: btx(106), 105: btx(106), 106: btx(106), 107: "pending"})
+        self.assertEqual([(x["height"], x["covers_from"]) for x in self.read("base_anchors.jsonl")], [(103, 101), (106, 104)])
+        self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 9, "height": 106})
+
+    def test_the_range_continues_across_runs(self):
+        b = Base([(DEPLOY + 1, 103)], DEPLOY + 5)
+        self.go(103, b)
+        self.go(108, Base([(DEPLOY + 1, 103), (DEPLOY + 7, 108)], DEPLOY + 9))
+        self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()},
+                         {**{h: btx(103) for h in range(101, 104)}, **{h: btx(108) for h in range(104, 109)}})
+        self.assertEqual(self.read("base_anchors.jsonl")[-1]["covers_from"], 104)
+
+    def test_without_a_base_start_the_first_event_covers_its_own_height_only(self):
+        record.BASE_FROM = None
+        self.go(104, Base([(DEPLOY + 1, 103)], DEPLOY + 9))
+        self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()},
+                         {101: "not anchored yet", 102: "not anchored yet", 103: btx(103), 104: "not anchored yet"})
 
     def test_no_contract_address_means_no_base_call(self):
         record.BASE_ANCHOR = None
