@@ -345,9 +345,20 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     kept += [g for g in gaps]
     # 2c. the Base leg from Base itself; base_known.json holds Base answers for heights not recorded or still pending
     bcur_p, bk_p = os.path.join(d, "base_cursor.json"), os.path.join(d, "base_known.json")
-    bevs, bfails, bdone, bnote = read_base(base_rpcs() if base is None else base, (_load(bcur_p, None) or {}).get("block"), at)
+    bcur = _load(bcur_p, None) or {}
+    bevs, bfails, bdone, bnote = read_base(base_rpcs() if base is None else base, bcur.get("block"), at)
     known = _load(bk_p, {})
-    for e in bevs: known[str(e["height"])] = {"base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"]}
+    # v6.3 (Shawn 11:19Z (2)): one Base anchor covers every height since the previous one, (previous height, its height];
+    # the first covers from ATON_BASE_FROM, or its own height alone when no start is set
+    bprev = bcur.get("height")
+    for e in sorted(bevs, key=lambda e: (e["base_block"], e["base_log_index"])):
+        h = e["height"]
+        if bprev is not None and h <= bprev: e["covers_from"] = h  # never re-covers a range; its own height only
+        elif bprev is not None: e["covers_from"] = bprev + 1
+        else: e["covers_from"] = BASE_FROM if BASE_FROM is not None and BASE_FROM <= h else h
+        for k in range(e["covers_from"], h + 1):
+            known[str(k)] = {"base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"]}
+        bprev = h if bprev is None else max(bprev, h)
     try:
         items = [_with_base(_merge(it, anchor(it["height"])), known) for it in items]
         late = [_with_base(_merge(it, anchor(it["height"])), known) for it in late]
@@ -399,7 +410,7 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     if BASE_ANCHOR is not None:
         newest_h = last if latest is not None else rows[-1]["height"]
         _write(bk_p, {k: v for k, v in known.items() if int(k) in set(still) or int(k) > newest_h})
-        if bdone is not None: _write(bcur_p, {"block": bdone})
+        if bdone is not None: _write(bcur_p, dict({"block": bdone}, **({"height": bprev} if bprev is not None else {})))
     if latest is not None or rows: _write(cur_p, {"height": last if latest is not None else rows[-1]["height"]})
     print("recorded %d checkpoint(s) up to %s, %d late from re-read gaps, %d receipt(s) filled, %d pending, %d new gap(s), %d gap(s) open, %d Base anchor(s) read%s" %
           (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(late_rows), len(filled), len(set(still)), len(gaps), len(kept),
