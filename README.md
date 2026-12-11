@@ -34,6 +34,10 @@ events (`eth_getLogs` in 100-block windows from TWO public Base RPCs whose answe
 `base_checkpoint_id` is the checkpoint record's leaf (SHA-256 over the 133-byte record), not the explorer's `id`.
 Check one yourself: `cast call <ATON_BASE_ANCHOR> "idOf(uint64)(bytes32)" <height> --rpc-url https://mainnet.base.org`.
 
+The four settings can also be committed in `anchors.json` at the repo's root (a repo variable, when set, wins):
+`{"notary_from": <height>, "base_from": <height>, "base_anchor": "<AtonAnchor address>", "base_anchor_from_block": <its
+deploy block>}`; any other key or a malformed value stops the run, nothing written.
+
 A receipt reads `"not anchored yet"` for a checkpoint below its leg's first anchored height (`ATON_NOTARY_FROM`,
 `ATON_BASE_FROM`, set when each leg goes live), and `"pending"` from that height until it is served.
 
