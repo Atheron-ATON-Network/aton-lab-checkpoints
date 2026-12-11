@@ -52,11 +52,22 @@ BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 
 BASE_CALLS = 60  # windows a run: 6,000 blocks (~3.3 h of Base per 15-min run), the rest next run
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
+RETRY_WAITS = (2, 4, 8)  # v6.4 (the coordinator 15:12Z): a 5xx or a dropped connection is retried 3 times, 14 s at most
+SLEEP = None  # time.sleep; the tests put their own
+
 def _get(url, body=None):
+    import time
     h = {"user-agent": "aton-lab-checkpoints"}
     if body is not None: h["content-type"] = "application/json"
-    with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h), timeout=30) as r:
-        return json.load(r)
+    for wait in RETRY_WAITS + (None,):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h), timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or wait is None: raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if wait is None: raise
+        (SLEEP or time.sleep)(wait)
 
 def fetch():
     return _get(RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "aton_status", "params": []}).encode())["result"]
