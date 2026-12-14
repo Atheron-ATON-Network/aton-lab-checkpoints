@@ -38,6 +38,14 @@ The four settings can also be committed in `anchors.json` at the repo's root (a 
 `{"notary_from": <height>, "base_from": <height>, "base_anchor": "<AtonAnchor address>", "base_anchor_from_block": <its
 deploy block>}`; any other key or a malformed value stops the run, nothing written.
 
+The third receipt is the ATON-side record of each Base anchor: the `AtonAnchorReceipt` contract on 28667 (source in
+atheron-one-contracts `dao/src/anchor/AtonAnchorReceipt.sol`), sent only by its receipt key, emits
+`Receipted(uint64 indexed height, bytes32 indexed baseTx, address indexed poster, bytes32 checkpointId, uint64 baseBlock)`.
+Each run reads those events (`anchors.json`: `receipt_contract`, `receipt_poster`, `receipt_from_block`) and keeps one only
+if its height, Base tx, Base block and checkpoint id equal the Base anchor this repo read from Base itself; else a
+`"leg": "receipt"` line in `failures.jsonl`. Kept: `checkpoints/28667/aton_receipts.jsonl` and an `aton_receipt_tx` line in
+`receipts.jsonl`; the bootstrap manifest carries `aton_receipt_tx` too.
+
 A receipt reads `"not anchored yet"` for a checkpoint below its leg's first anchored height (`ATON_NOTARY_FROM`,
 `ATON_BASE_FROM`, set when each leg goes live), and `"pending"` from that height until it is served.
 

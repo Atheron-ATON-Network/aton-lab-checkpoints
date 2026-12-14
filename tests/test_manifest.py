@@ -38,6 +38,19 @@ class T(unittest.TestCase):
         self.assertEqual(m["packages"][0]["checkpoint"]["base_anchor_tx"], "pending")
         self.assertEqual(m["chainId"], 28667); self.assertEqual(m["generated_at"], "2026-12-08T09:00:00Z")
         self.assertTrue(os.path.exists(os.path.join(self.d, "manifests", "28667", "1800.json")))
+    def test_base_and_aton_receipts_that_landed_later_flip_the_manifest(self):
+        # 14 Dec: the coordinator's 'the bootstrap manifest flips to the real receipts as they land': a row recorded
+        # 'not anchored yet', then receipts.jsonl's leg base and leg receipt lines
+        self.lines([{"height": 300, "id": "0x" + H("c"), "notary_tx": "0x" + H("1"), "base_anchor_tx": "not anchored yet", "base_block": "not anchored yet"}])
+        self.lines([{"height": 300, "base_anchor_tx": "0x" + H("2"), "base_block": 7, "leg": "base"},
+                    {"height": 300, "aton_receipt_tx": "0x" + H("3"), "aton_receipt_block": 9, "leg": "receipt"}], f="receipts.jsonl")
+        self.packages([pkg(900)]); rc, o = self.run_it(); self.assertEqual(rc, 0, o)
+        c = self.man()["packages"][0]["checkpoint"]
+        self.assertEqual((c["notary_tx"], c["base_anchor_tx"], c["base_block"], c.get("aton_receipt_tx")), ("0x" + H("1"), "0x" + H("2"), 7, "0x" + H("3")))
+    def test_no_aton_receipt_yet_reads_pending(self):
+        self.lines([{"height": 300, "id": "0x" + H("c"), "notary_tx": "0x" + H("1"), "base_anchor_tx": "0x" + H("2"), "base_block": 7}])
+        self.packages([pkg(900)]); self.run_it()
+        self.assertEqual(self.man()["packages"][0]["checkpoint"].get("aton_receipt_tx"), "pending")
     def test_a_checkpoint_not_recorded_yet_reads_pending_and_says_so(self):
         self.packages([pkg(900)]); self.run_it()
         self.assertEqual(self.man()["packages"][0]["checkpoint"]["notary_tx"], "pending")

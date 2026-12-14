@@ -84,6 +84,62 @@ def anchor(h, sleep=None):
 class BaseUnread(Exception):
     pass
 
+# v6.6, the third receipt: AtonAnchorReceipt on 28667 (atheron-one-contracts dao/src/anchor/AtonAnchorReceipt.sol), sent by
+# its immutable receipt key; read from the Lab's logs route (the public route serves no eth_getLogs), and each event kept
+# only if it equals the Base anchor this repo already read from Base itself
+RECEIPT_CONTRACT = os.environ.get("ATON_RECEIPT_CONTRACT", "").strip().lower() or None
+RECEIPT_POSTER = os.environ.get("ATON_RECEIPT_POSTER", "").strip().lower() or None
+RECEIPT_FROM_BLOCK = int(os.environ["ATON_RECEIPT_FROM_BLOCK"]) if os.environ.get("ATON_RECEIPT_FROM_BLOCK") else None
+LOGS_RPC = os.environ.get("ATON_LAB_LOGS_RPC", "https://wallet-rpc-lab.aton-chain.com/wallet")
+RECEIPTED_TOPIC = "0x486dda5b766f254221fbd109e88ba24c6cab3ceae28bb32500a5bcfc268bc902"  # keccak256("Receipted(uint64,bytes32,address,bytes32,uint64)")
+RECEIPT_SPAN, RECEIPT_CALLS, RECEIPT_CONF = 1000, 20, 20  # blocks per eth_getLogs, windows a run, blocks kept back from the head
+
+def lab_logs(method, params):
+    try:
+        r = _get(LOGS_RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise BaseUnread("%s %s" % (LOGS_RPC, type(e).__name__))
+    if "result" not in r: raise BaseUnread("%s error %s" % (LOGS_RPC, str(r.get("error"))[:80]))
+    return r["result"]
+
+def read_receipts(rpc, cursor, base_by_h, at):
+    """Receipted events up to the head less RECEIPT_CONF: (kept, failures, new cursor block or None, note). An event whose
+    height has no Base anchor read yet stops the reading at its block (re-read next run); a mismatch is a failure."""
+    if RECEIPT_CONTRACT is None or RECEIPT_POSTER is None: return [], [], None, ""
+    lo = cursor + 1 if cursor is not None else RECEIPT_FROM_BLOCK
+    if lo is None: return [], [], None, "; receipts skipped: no receipt_from_block"
+    kept, fails, done = [], [], None
+    try:
+        top = int(rpc("eth_blockNumber", []), 16) - RECEIPT_CONF
+        for _ in range(RECEIPT_CALLS):
+            if lo > top: break
+            hi = min(lo + RECEIPT_SPAN - 1, top)
+            logs = rpc("eth_getLogs", [{"address": RECEIPT_CONTRACT, "topics": [RECEIPTED_TOPIC], "fromBlock": hex(lo), "toBlock": hex(hi)}])
+            got, bad, stop = [], [], None
+            for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x.get("logIndex", "0x0"), 16))):
+                t = [str(x).lower() for x in (lg.get("topics") or [])]
+                if str(lg.get("address", "")).lower() != RECEIPT_CONTRACT or not t or t[0] != RECEIPTED_TOPIC or lg.get("removed"): continue
+                blk, tx, data = int(lg["blockNumber"], 16), str(lg.get("transactionHash", "")).lower(), str(lg.get("data", "")).lower()
+                if len(t) != 4 or not all(map(_hex32, t[1:])) or not _hex32(tx) or len(data) != 130:
+                    bad.append({"height": None, "leg": "receipt", "reason": "a malformed Receipted log", "aton_receipt_tx": tx, "seen_at": at}); continue
+                h, poster = int(t[1], 16), "0x" + t[3][-40:]
+                cid, bblock = "0x" + data[2:66], int(data[66:], 16)
+                b = base_by_h.get(h)
+                if poster != RECEIPT_POSTER: why = "sent by %s, not the receipt key" % poster
+                elif b is None: stop = blk; break
+                elif (b["base_anchor_tx"], b["base_block"], b.get("base_checkpoint_id")) != (t[2], bblock, cid):
+                    why = "does not equal the Base anchor read from Base (tx %s block %s)" % (b["base_anchor_tx"], b["base_block"])
+                else:
+                    got.append({"height": h, "aton_receipt_tx": tx, "aton_receipt_block": blk, "base_anchor_tx": t[2], "read_at": at}); continue
+                bad.append({"height": h, "leg": "receipt", "reason": "Receipted " + why, "aton_receipt_tx": tx, "seen_at": at})
+            if stop is not None:
+                kept += [g for g in got if g["aton_receipt_block"] < stop]; fails += [x for x in bad]
+                return kept, fails, stop - 1, "; receipts wait at 28667 block %d (its Base anchor not read yet)" % stop
+            kept += got; fails += bad; done, lo = hi, hi + 1
+    except (BaseUnread, KeyError, TypeError, ValueError) as e:
+        return kept, fails, done, "; receipts unread (%s), cursor kept" % e
+    return kept, fails, done, ""
+
 def _rpc(u, method, params):
     """One JSON-RPC call to ONE Base RPC; BaseUnread if it does not answer."""
     try:
@@ -245,6 +301,11 @@ CONFIG = {  # anchors.json key -> (env, the module setting, its check)
                     and all(c in "0123456789abcdef" for c in v[2:].lower())),
     "base_anchor_from_block": ("ATON_BASE_ANCHOR_FROM_BLOCK", "BASE_ANCHOR_FROM_BLOCK",
                                lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+    "receipt_contract": ("ATON_RECEIPT_CONTRACT", "RECEIPT_CONTRACT", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                         and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "receipt_poster": ("ATON_RECEIPT_POSTER", "RECEIPT_POSTER", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                       and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "receipt_from_block": ("ATON_RECEIPT_FROM_BLOCK", "RECEIPT_FROM_BLOCK", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
 }
 
 def _settings(repo):
@@ -265,7 +326,7 @@ def _settings(repo):
         if not os.environ.get(env): globals()[name] = v.lower() if isinstance(v, str) else v
     return None
 
-def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None):
+def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs):
     bad = _settings(repo)
     if bad:
         print("STOP: " + bad + "; nothing written", file=out); return 5
@@ -411,6 +472,21 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
         _append(os.path.join(d, "receipts.jsonl"), base_filled)
         if not os.path.exists(br_p): _write(br_p, {"backfilled_at": at, "count": len(earlier)})
     _append(os.path.join(d, "base_anchors.jsonl"), bevs)
+    # v6.6: the third receipt, each matched against the Base anchors read from Base (the ledger + this run's)
+    rcur_p = os.path.join(d, "receipt_cursor.json"); rnote, revs = "", []
+    if RECEIPT_CONTRACT is not None:
+        base_by_h = {}
+        ba_p = os.path.join(d, "base_anchors.jsonl")
+        if os.path.exists(ba_p):
+            with open(ba_p) as fh:
+                for l in fh:
+                    if l.strip(): e = json.loads(l); base_by_h[e["height"]] = e
+        revs, rfails, rdone, rnote = read_receipts(lab_logs, (_load(rcur_p, None) or {}).get("block"), base_by_h, at)
+        _append(os.path.join(d, "aton_receipts.jsonl"), revs)
+        _append(os.path.join(d, "receipts.jsonl"), [{"height": e["height"], "aton_receipt_tx": e["aton_receipt_tx"],
+                                                     "aton_receipt_block": e["aton_receipt_block"], "filled_at": at, "leg": "receipt"} for e in revs])
+        _append(os.path.join(d, "failures.jsonl"), rfails)
+        if rdone is not None: _write(rcur_p, {"block": rdone})
     still += [r["height"] for r in rows + late_rows if any(r[k] == "pending" for k in RECEIPTS)]
     _write(og_p, kept)  # always: once seeded from gaps.jsonl, a rerun must never seed (and record late) again
     _write(pend_p, sorted(set(still)))
@@ -422,7 +498,7 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     if latest is not None or rows: _write(cur_p, {"height": last if latest is not None else rows[-1]["height"]})
     print("recorded %d checkpoint(s) up to %s, %d late from re-read gaps, %d receipt(s) filled, %d pending, %d new gap(s), %d gap(s) open, %d Base anchor(s) read%s" %
           (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(late_rows), len(filled), len(set(still)), len(gaps), len(kept),
-           len(bevs), bnote), file=out)
+           len(bevs), bnote + ("; %d ATON receipt(s)" % len(revs) if RECEIPT_CONTRACT is not None else "") + rnote), file=out)
     return 0
 
 def _age_s(stamp, at):
