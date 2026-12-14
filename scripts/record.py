@@ -400,6 +400,10 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
         earlier = []
         if not os.path.exists(br_p) and os.path.exists(ba_p):
             with open(ba_p) as fh: earlier = [json.loads(l) for l in fh if l.strip()]
+            rp = os.path.join(d, "receipts.jsonl")  # a backfill cut short before its mark: never twice (renders-2 10:18Z)
+            if os.path.exists(rp):
+                with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
+                earlier = [e for e in earlier if e["height"] not in have]
         this_run = {r["height"] for r in rows + late_rows} | {f["height"] for f in filled}  # those carry it already
         base_filled = [{"height": e["height"], "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"],
                         "filled_at": at, "leg": "base"}

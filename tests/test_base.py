@@ -199,6 +199,18 @@ class T(unittest.TestCase):
         self.assertEqual([(x["height"], x["base_anchor_tx"]) for x in self.read("receipts.jsonl")],
                          [(102, btx(102)), (103, btx(103))])  # once each; 900 is not recorded yet, left to its row
 
+    def test_a_backfill_cut_short_never_writes_a_base_receipt_twice(self):
+        # renders-2 10:18Z LOW: a run killed after the backfill's receipts but before its mark reruns the backfill
+        record.BASE_FROM = None
+        self.go(105, Base([], DEPLOY + 5))
+        os.remove(os.path.join(self.c, "base_receipts.json"))
+        with open(os.path.join(self.c, "base_anchors.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8}) + "\n")
+        with open(os.path.join(self.c, "receipts.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8, "leg": "base"}) + "\n")
+        self.go(105, Base([], DEPLOY + 20))
+        self.assertEqual([x["height"] for x in self.read("receipts.jsonl")], [103])
+
     def test_no_contract_address_means_no_base_call(self):
         record.BASE_ANCHOR = None
         b = Base([(DEPLOY + 1, 101)], DEPLOY + 9)
