@@ -391,6 +391,21 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     _append(os.path.join(d, "receipts.jsonl"), filled)
     fails = [{"height": it["height"], "leg": "notary", "reason": it["_notary_fail"], "seen_at": at} for it in items + late if it.get("_notary_fail")]
     _append(os.path.join(d, "failures.jsonl"), fails + fail_reads + bfails)
+    # v6.5 (14 Dec): a Base anchor for a height already recorded (its row written in an earlier run) goes to receipts.jsonl
+    # at once; rows are recorded before the poster anchors them, and a row not pending would never carry it. Once, the
+    # Base anchors read before this change are backfilled the same way (base_receipts.json marks it done).
+    if BASE_ANCHOR is not None and (latest is not None or rows):
+        newest_h = last if latest is not None else rows[-1]["height"]
+        ba_p, br_p = os.path.join(d, "base_anchors.jsonl"), os.path.join(d, "base_receipts.json")
+        earlier = []
+        if not os.path.exists(br_p) and os.path.exists(ba_p):
+            with open(ba_p) as fh: earlier = [json.loads(l) for l in fh if l.strip()]
+        this_run = {r["height"] for r in rows + late_rows} | {f["height"] for f in filled}  # those carry it already
+        base_filled = [{"height": e["height"], "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"],
+                        "filled_at": at, "leg": "base"}
+                       for e in earlier + bevs if e["height"] <= newest_h and not (e in bevs and e["height"] in this_run)]
+        _append(os.path.join(d, "receipts.jsonl"), base_filled)
+        if not os.path.exists(br_p): _write(br_p, {"backfilled_at": at, "count": len(earlier)})
     _append(os.path.join(d, "base_anchors.jsonl"), bevs)
     still += [r["height"] for r in rows + late_rows if any(r[k] == "pending" for k in RECEIPTS)]
     _write(og_p, kept)  # always: once seeded from gaps.jsonl, a rerun must never seed (and record late) again

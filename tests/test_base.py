@@ -177,6 +177,28 @@ class T(unittest.TestCase):
         self.go(101, [Base([(DEPLOY + 1, 101)], DEPLOY + 900), Base([(DEPLOY + 1, 101)], DEPLOY + 50)])
         self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 50})
 
+    def test_a_base_anchor_for_an_already_recorded_height_lands_in_receipts(self):
+        # 14 Dec: rows are recorded before the Base poster anchors them, and with no base_from they are not pending, so
+        # the Base tx must reach receipts.jsonl directly (row 105209 read 'not anchored yet' with its anchor on Base)
+        record.BASE_FROM = None
+        self.go(103, Base([], DEPLOY + 5))
+        self.go(104, Base([(DEPLOY + 7, 102)], DEPLOY + 9))
+        self.assertEqual([(x["height"], x["base_anchor_tx"], x["base_block"], x["leg"]) for x in self.read("receipts.jsonl")],
+                         [(102, btx(102), DEPLOY + 7, "base")])
+        self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()}[104], "not anchored yet")
+
+    def test_the_base_anchors_already_read_are_backfilled_into_receipts_once(self):
+        record.BASE_FROM = None
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 9))  # 102 recorded in this run: its row carries it, no receipt
+        os.remove(os.path.join(self.c, "base_receipts.json"))  # a repo from before this change
+        with open(os.path.join(self.c, "base_anchors.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8}) + "\n")
+            fh.write(json.dumps({"height": 900, "base_anchor_tx": btx(900), "base_block": DEPLOY + 8}) + "\n")
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 20))
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 30))
+        self.assertEqual([(x["height"], x["base_anchor_tx"]) for x in self.read("receipts.jsonl")],
+                         [(102, btx(102)), (103, btx(103))])  # once each; 900 is not recorded yet, left to its row
+
     def test_no_contract_address_means_no_base_call(self):
         record.BASE_ANCHOR = None
         b = Base([(DEPLOY + 1, 101)], DEPLOY + 9)
