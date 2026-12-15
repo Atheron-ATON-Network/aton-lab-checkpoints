@@ -17,6 +17,7 @@ import datetime, glob, json, os, re, sys
 CHAIN_ID = 28667
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CID = re.compile(r"b[a-z2-7]{58,}")  # CIDv1, base32 lower ('bafy...')
+PLACEHOLDERS = ("pending", "not anchored yet")
 RECEIPTS = ("notary_tx", "base_anchor_tx", "base_block", "aton_receipt_tx")  # v6.6: the third, AtonAnchorReceipt on 28667
 
 def now():
@@ -34,7 +35,8 @@ def _checkpoints(repo):
         with open(rp) as fh:
             for l in fh:
                 r = json.loads(l)
-                if r["height"] in out: out[r["height"]].update({k: r[k] for k in RECEIPTS if k in r})
+                # a placeholder ('pending', 'not anchored yet') never replaces a receipt already read
+                if r["height"] in out: out[r["height"]].update({k: r[k] for k in RECEIPTS if k in r and r[k] not in PLACEHOLDERS})
     return out
 
 def _check(p, seen):
