@@ -337,9 +337,11 @@ def _settings(repo):
 
 def _base_ranges(d, bevs, newest_h, anchor, at):
     """v6.8 (Shawn 11 Dec 11:19Z (2)): one Base anchor covers a range of checkpoints. For each Base anchor this repo read from
-    Base itself, the explorer's verified 'base' object at its height names the range (from, to]; every height in it gets a
-    Base receipt in receipts.jsonl, kept only if the explorer's to, tx, block and root equal the anchor read from Base and a
-    height inside the range names the same tx. At most RANGES_A_RUN a run; the rest, an unread explorer, or a range above
+    Base itself, the explorer's verified 'base' object at its height names the range [from, to], INCLUSIVE (live 15 Dec:
+    115228 in [114961, 115228], 115229 in [115229, 115411]); every height in it gets a Base receipt in receipts.jsonl, kept
+    only if the explorer's to, tx, block and root equal the anchor read from Base, its 'from' equals the PREVIOUS Base
+    anchor's height + 1 by this repo's ledger (Base-read data, the reviewer 06:50Z MED and security-ops P1), and a height
+    inside names the same tx and range. The ledger's first anchor, with no previous one read, covers its own height only. At most RANGES_A_RUN a run; the rest, an unread explorer, or a range above
     the newest recorded height wait in base_ranges.json. The first run queues every anchor already in the ledger.
     Returns the failure lines."""
     ba_p, wr_p, rp = os.path.join(d, "base_anchors.jsonl"), os.path.join(d, "base_ranges.json"), os.path.join(d, "receipts.jsonl")
@@ -355,6 +357,7 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
     if os.path.exists(rp):
         with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
     out, fails, keep, done = [], [], [], 0
+    heights = sorted(ledger)
     for top in wait:
         e = ledger.get(top)
         if e is None: continue
@@ -362,16 +365,18 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
         done += 1
         b = ((anchor(top) or {}).get("base") or {})
         if b.get("status") != "verified": keep.append(top); continue
-        f = b.get("from")
-        ok = (b.get("to") == top and isinstance(f, int) and not isinstance(f, bool) and 0 < f <= top and str(b.get("tx", "")).lower() == e["base_anchor_tx"]
-              and b.get("block") == e["base_block"] and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id"))
+        prev = max((h for h in heights if h < top), default=None)
+        ef = b.get("from")
+        f = top if prev is None else prev + 1  # the start by the ledger alone
+        ok = (b.get("to") == top and str(b.get("tx", "")).lower() == e["base_anchor_tx"] and b.get("block") == e["base_block"]
+              and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f))
         if ok:
             mid = ((anchor((f + top) // 2) or {}).get("base") or {})
             if mid.get("status") != "verified": keep.append(top); continue
-            ok = str(mid.get("tx", "")).lower() == e["base_anchor_tx"] and mid.get("from") == f and mid.get("to") == top
+            ok = str(mid.get("tx", "")).lower() == e["base_anchor_tx"] and mid.get("from") == ef and mid.get("to") == top
         if not ok:
-            fails.append({"height": top, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base: %s"
-                          % json.dumps({k: b.get(k) for k in ("from", "to", "tx", "block", "base_root")}), "seen_at": at})
+            fails.append({"height": top, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger %s): %s"
+                          % (f, json.dumps({k: b.get(k) for k in ("from", "to", "tx", "block", "base_root")})), "seen_at": at})
             continue
         for h in range(f, top + 1):
             if h not in have:
