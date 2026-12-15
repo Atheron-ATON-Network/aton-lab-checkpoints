@@ -51,6 +51,14 @@ class T(unittest.TestCase):
         self.lines([{"height": 300, "id": "0x" + H("c"), "notary_tx": "0x" + H("1"), "base_anchor_tx": "0x" + H("2"), "base_block": 7}])
         self.packages([pkg(900)]); self.run_it()
         self.assertEqual(self.man()["packages"][0]["checkpoint"].get("aton_receipt_tx"), "pending")
+    def test_a_later_placeholder_never_replaces_a_real_receipt(self):
+        # 15 Dec: a late Notary fill line for 116283 carried base_anchor_tx 'not anchored yet' AFTER its Base range receipt
+        self.lines([{"height": 300, "id": "0x" + H("c"), "notary_tx": "pending", "base_anchor_tx": "not anchored yet", "base_block": "not anchored yet"}])
+        self.lines([{"height": 300, "base_anchor_tx": "0x" + H("2"), "base_block": 7, "leg": "base"},
+                    {"height": 300, "notary_tx": "0x" + H("1"), "base_anchor_tx": "not anchored yet", "base_block": "not anchored yet"}], f="receipts.jsonl")
+        self.packages([pkg(900)]); rc, o = self.run_it(); self.assertEqual(rc, 0, o)
+        c = self.man()["packages"][0]["checkpoint"]
+        self.assertEqual((c["notary_tx"], c["base_anchor_tx"], c["base_block"]), ("0x" + H("1"), "0x" + H("2"), 7))
     def test_a_checkpoint_not_recorded_yet_reads_pending_and_says_so(self):
         self.packages([pkg(900)]); self.run_it()
         self.assertEqual(self.man()["packages"][0]["checkpoint"]["notary_tx"], "pending")

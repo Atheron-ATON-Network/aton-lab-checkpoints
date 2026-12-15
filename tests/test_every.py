@@ -87,6 +87,20 @@ class T(unittest.TestCase):
         self.assertEqual([x["height"] for x in self.read("receipts.jsonl")], [102])
         self.assertEqual(self.read("pending.json"), [103])
         self.assertEqual([x["height"] for x in self.lines()], [101, 102, 103], "history lines are never rewritten")
+    def test_a_late_receipt_line_carries_no_placeholder(self):
+        # 15 Dec: a late Notary fill wrote base_anchor_tx 'not anchored yet' for a height whose Base receipt was already
+        # in receipts.jsonl; a receipt line now carries only what landed
+        record.NOTARY_FROM, record.BASE_FROM = 101, None
+        self.seed(100)
+        self.run_with(status(101), Explorer(range(1, 102)))
+        ex = Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": "0x" + "ab" * 32, "anchored_at": 5}})
+        self.run_with(status(101), ex)
+        r = self.read("receipts.jsonl")
+        self.assertIsNotNone(r, "no receipt line written")
+        self.assertEqual([x["height"] for x in r], [101])
+        self.assertNotIn("base_anchor_tx", r[0]); self.assertNotIn("base_block", r[0])
+        self.assertEqual(r[0]["notary_tx"], "0x" + "ab" * 32)
+
     def test_wrong_chain_or_genesis_still_refused(self):
         self.assertNotEqual(self.run_with(status(100, chain=28662), Explorer(range(1, 101)))[0], 0)
         self.assertNotEqual(self.run_with(status(100, gen="0x" + "74" * 32), Explorer(range(1, 101)))[0], 0)

@@ -506,7 +506,9 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
                     rx = dict(rx, notary_tx="does not verify: %s" % x["_notary_fail"])
                     filled.append(dict(height=h, filled_at=at, final=True, **rx)); continue
             if rx and all(v != "pending" for v in rx.values()):
-                filled.append(dict(height=h, filled_at=at, **rx))
+                # only what landed: a leg not started ('not anchored yet') is no receipt, and written after that leg's own
+                # line it would contradict it (15 Dec: 116283's Notary fill after its Base range receipt)
+                filled.append(dict(height=h, filled_at=at, **{k: v for k, v in rx.items() if v != NOT_YET}))
             elif x is None or not isinstance(x.get("recorded_time"), int) or _age_ok(x["recorded_time"], at):
                 still.append(h)
     _append(os.path.join(d, "receipts.jsonl"), filled)
