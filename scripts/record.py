@@ -53,6 +53,7 @@ BASE_CALLS = 60  # windows a run: at 100 blocks 6,000 (~3.3 h of Base); at 5,000
 # v6.7 (the coordinator 15 Dec, Shawn P0: the scan sat ~126k blocks behind): each RPC's eth_getLogs range cap, probed 15 Dec
 # ~04:0xZ with the AtonAnchor filter; a window is the SMALLER of the agreeing pair's, so no block is ever skipped
 BASE_RPC_SPAN = {"https://base-rpc.publicnode.com": 10000, "https://base.public.blockpi.network/v1/rpc/public": 5000}
+RANGES_A_RUN = 20  # v6.8: Base anchors whose range is filled a run (2 explorer reads each); the rest wait (base_ranges.json)
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
 def _get(url, body=None):
@@ -334,6 +335,57 @@ def _settings(repo):
         if not os.environ.get(env): globals()[name] = v.lower() if isinstance(v, str) else v
     return None
 
+def _base_ranges(d, bevs, newest_h, anchor, at):
+    """v6.8 (Shawn 11 Dec 11:19Z (2)): one Base anchor covers a range of checkpoints. For each Base anchor this repo read from
+    Base itself, the explorer's verified 'base' object at its height names the range [from, to], INCLUSIVE (live 15 Dec:
+    115228 in [114961, 115228], 115229 in [115229, 115411]); every height in it gets a Base receipt in receipts.jsonl, kept
+    only if the explorer's to, tx, block and root equal the anchor read from Base, its 'from' equals the PREVIOUS Base
+    anchor's height + 1 by this repo's ledger (Base-read data, the reviewer 06:50Z MED and security-ops P1), and a height
+    inside names the same tx and range. The ledger's first anchor, with no previous one read, covers its own height only. At most RANGES_A_RUN a run; the rest, an unread explorer, or a range above
+    the newest recorded height wait in base_ranges.json. The first run queues every anchor already in the ledger.
+    Returns the failure lines."""
+    ba_p, wr_p, rp = os.path.join(d, "base_anchors.jsonl"), os.path.join(d, "base_ranges.json"), os.path.join(d, "receipts.jsonl")
+    ledger = {}
+    if os.path.exists(ba_p):
+        with open(ba_p) as fh:
+            for l in fh:
+                if l.strip(): e = json.loads(l); ledger[e["height"]] = e
+    for e in bevs: ledger[e["height"]] = e
+    state = _load(wr_p, None)
+    wait = sorted(set((state or {}).get("wait", []) if state is not None else ledger) | {e["height"] for e in bevs})
+    have = set()
+    if os.path.exists(rp):
+        with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
+    out, fails, keep, done = [], [], [], 0
+    heights = sorted(ledger)
+    for top in wait:
+        e = ledger.get(top)
+        if e is None: continue
+        if top > newest_h or done >= RANGES_A_RUN: keep.append(top); continue
+        done += 1
+        b = ((anchor(top) or {}).get("base") or {})
+        if b.get("status") != "verified": keep.append(top); continue
+        prev = max((h for h in heights if h < top), default=None)
+        ef = b.get("from")
+        f = top if prev is None else prev + 1  # the start by the ledger alone
+        ok = (b.get("to") == top and str(b.get("tx", "")).lower() == e["base_anchor_tx"] and b.get("block") == e["base_block"]
+              and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f))
+        if ok:
+            mid = ((anchor((f + top) // 2) or {}).get("base") or {})
+            if mid.get("status") != "verified": keep.append(top); continue
+            ok = str(mid.get("tx", "")).lower() == e["base_anchor_tx"] and mid.get("from") == ef and mid.get("to") == top
+        if not ok:
+            fails.append({"height": top, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger %s): %s"
+                          % (f, json.dumps({k: b.get(k) for k in ("from", "to", "tx", "block", "base_root")})), "seen_at": at})
+            continue
+        for h in range(f, top + 1):
+            if h not in have:
+                out.append({"height": h, "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"], "base_root": e["base_checkpoint_id"],
+                            "base_range": [f, top], "filled_at": at, "leg": "base"}); have.add(h)
+    _append(rp, out)
+    _write(wr_p, {"wait": keep, "updated_at": at})
+    return fails
+
 def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs):
     bad = _settings(repo)
     if bad:
@@ -479,6 +531,9 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
                        for e in earlier + bevs if e["height"] <= newest_h and not (e in bevs and e["height"] in this_run)]
         _append(os.path.join(d, "receipts.jsonl"), base_filled)
         if not os.path.exists(br_p): _write(br_p, {"backfilled_at": at, "count": len(earlier)})
+    if BASE_ANCHOR is not None and (latest is not None or rows):
+        rfails = _base_ranges(d, bevs, last if latest is not None else rows[-1]["height"], anchor, at)
+        _append(os.path.join(d, "failures.jsonl"), rfails)
     _append(os.path.join(d, "base_anchors.jsonl"), bevs)
     # v6.6: the third receipt, each matched against the Base anchors read from Base (the ledger + this run's)
     rcur_p = os.path.join(d, "receipt_cursor.json"); rnote, revs = "", []
