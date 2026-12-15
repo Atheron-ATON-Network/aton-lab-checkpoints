@@ -51,7 +51,7 @@ ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
 BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
 BASE_CALLS = 60  # windows a run: at 100 blocks 6,000 (~3.3 h of Base); at 5,000 (two wide RPCs) 300,000 (~7 days)
 # v6.7 (the coordinator 15 Dec, Shawn P0: the scan sat ~126k blocks behind): each RPC's eth_getLogs range cap, probed 15 Dec
-# 18:xxZ with the AtonAnchor filter; a window is the SMALLER of the agreeing pair's, so no block is ever skipped
+# ~04:0xZ with the AtonAnchor filter; a window is the SMALLER of the agreeing pair's, so no block is ever skipped
 BASE_RPC_SPAN = {"https://base-rpc.publicnode.com": 10000, "https://base.public.blockpi.network/v1/rpc/public": 5000}
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
