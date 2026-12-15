@@ -50,9 +50,11 @@ BASE_CHAIN = "0x2105"  # 8453
 # from Monad itself exactly as Base is; set by anchors.json monad_anchor + monad_anchor_from_block once deployed
 MONAD_ANCHOR = os.environ.get("ATON_MONAD_ANCHOR", "").strip().lower() or None
 MONAD_ANCHOR_FROM_BLOCK = int(os.environ["ATON_MONAD_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_MONAD_ANCHOR_FROM_BLOCK") else None
-MONAD_RPCS = [u.strip() for u in os.environ.get("ATON_MONAD_RPCS", "https://rpc2.monad.xyz,https://rpc3.monad.xyz,https://rpc.monad.xyz,https://rpc1.monad.xyz").split(",") if u.strip()]
+MONAD_RPCS = [u.strip() for u in os.environ.get("ATON_MONAD_RPCS", "https://rpc2.monad.xyz,https://infra.originstake.com/monad/evm,https://monad-mainnet.drpc.org,https://rpc.ankr.com/monad_mainnet,https://rpc3.monad.xyz,https://rpc.monad.xyz").split(",") if u.strip()]
 MONAD_CHAIN = "0x8f"  # 143
-MONAD_RPC_SPAN = {"https://rpc2.monad.xyz": 10000, "https://rpc3.monad.xyz": 1000}  # eth_getLogs caps, probed 15 Dec 19:1xZ
+# eth_getLogs caps, probed 15 Dec 19:1xZ / 22:4xZ; the agreeing pair is always two OPERATORS (security-ops 20:02Z M1):
+# monad.xyz, originstake.com, drpc.org, ankr.com
+MONAD_RPC_SPAN = {"https://rpc2.monad.xyz": 10000, "https://rpc3.monad.xyz": 1000, "https://infra.originstake.com/monad/evm": 1000}
 ANCHORED_TOPIC = "0xba6fa5dea6400fd3f16d05cd937a297f64cef648be1045ecd472456d19d0e3f7"  # keccak256("Anchored(uint64,bytes32,bytes32)")
 ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
 BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
@@ -165,6 +167,11 @@ class _Rpc:
     def __init__(self, url, spans=None): self.url, self.span = url, (BASE_RPC_SPAN if spans is None else spans).get(url, BASE_SPAN)
     def __call__(self, method, params): return _rpc(self.url, method, params)
 
+def operator(url):
+    """Who runs an RPC, by its registered domain (the host's last two labels): two RPCs of one operator are one word."""
+    host = urllib.parse.urlparse(url).hostname or ""
+    return ".".join(host.split(".")[-2:])
+
 def base_rpcs():
     """The public Base RPCs, in order."""
     return [_Rpc(u) for u in BASE_RPCS]
@@ -195,8 +202,10 @@ def read_base(rpcs, cursor, at, addr=None, chain=None, from_block=None, name="Ba
     unreadable or disputed window ends the reading there, keeping the windows already read."""
     if name == "Base": addr, chain, from_block = BASE_ANCHOR, BASE_CHAIN, BASE_ANCHOR_FROM_BLOCK  # the Base leg as before
     if addr is None: return [], [], None, ""
-    ok, wrong = [], 0
+    ok, wrong, same = [], 0, 0
     for r in rpcs:
+        if ok and getattr(r, "url", None) and getattr(ok[0][0], "url", None) and operator(r.url) == operator(ok[0][0].url):
+            same += 1; continue  # the pair is two operators, never one party's word twice (security-ops 20:02Z M1)
         try:
             if r("eth_chainId", []) != chain: wrong += 1; continue
             t = int(r("eth_getBlockByNumber", ["finalized", False])["number"], 16)
@@ -207,7 +216,8 @@ def read_base(rpcs, cursor, at, addr=None, chain=None, from_block=None, name="Ba
             continue
         if len(ok) == 2: break
     if len(ok) < 2:
-        return [], [], None, "; %s unread: fewer than two RPCs answered as %s (%d not %s), its cursor kept" % (name, name, wrong, name)
+        return [], [], None, "; %s unread: fewer than two RPCs answered as %s (%d not %s%s), its cursor kept" % (
+            name, name, wrong, name, ", %d passed over as one operator" % same if same else "")
     (a, ta), (b, tb) = ok
     top, span = min(ta, tb), min(getattr(a, "span", BASE_SPAN), getattr(b, "span", BASE_SPAN))
     lo = cursor + 1 if cursor is not None else from_block
@@ -561,8 +571,24 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
         mevs, mfails, mdone, mnote = read_base(monad_rpcs() if monad is None else monad, (_load(mcur_p, None) or {}).get("block"), at,
                                                addr=MONAD_ANCHOR, chain=MONAD_CHAIN, from_block=MONAD_ANCHOR_FROM_BLOCK, name="Monad")
         _append(os.path.join(d, "monad_anchors.jsonl"), [{("monad" + k[4:] if k.startswith("base") else k): v for k, v in e.items()} for e in mevs])
-        _append(os.path.join(d, "receipts.jsonl"), [{"height": e["height"], "monad_anchor_tx": e["base_anchor_tx"], "monad_block": e["base_block"],
-                                                     "filled_at": at, "leg": "monad"} for e in mevs])
+        # ANM3 (security-ops-chain; security-ops 20:02Z M2): where both legs anchored a height they must name the same
+        # checkpoint id and Notary tx; a mismatch is a 'compare' failure and NO Monad receipt; a receipt says if compared
+        bled = {}
+        bp = os.path.join(d, "base_anchors.jsonl")
+        if os.path.exists(bp):
+            with open(bp) as fh:
+                for l in fh:
+                    if l.strip(): x = json.loads(l); bled[x["height"]] = x
+        mrows = []
+        for e in mevs:
+            b = bled.get(e["height"])
+            if b is not None and (b.get("base_checkpoint_id"), b.get("aton_notary_tx")) != (e["base_checkpoint_id"], e["aton_notary_tx"]):
+                mfails.append({"height": e["height"], "leg": "compare", "reason": "Monad names %s / %s, Base %s / %s" % (
+                    e["base_checkpoint_id"], e["aton_notary_tx"], b.get("base_checkpoint_id"), b.get("aton_notary_tx")),
+                    "monad_anchor_tx": e["base_anchor_tx"], "seen_at": at}); continue
+            mrows.append({"height": e["height"], "monad_anchor_tx": e["base_anchor_tx"], "monad_block": e["base_block"],
+                          "compared": b is not None, "filled_at": at, "leg": "monad"})
+        _append(os.path.join(d, "receipts.jsonl"), mrows)
         _append(os.path.join(d, "failures.jsonl"), mfails)
         if mdone is not None: _write(mcur_p, {"block": mdone})
     # v6.6: the third receipt, each matched against the Base anchors read from Base (the ledger + this run's)

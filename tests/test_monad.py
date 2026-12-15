@@ -59,5 +59,33 @@ class T(unittest.TestCase):
         self.go(b)
         self.assertEqual(b.calls, [])
 
+    def test_the_agreeing_pair_must_be_two_operators(self):
+        # security-ops 20:02Z M1: every monad.xyz RPC is one operator, so their agreement is one party's word
+        a, b = Base([(DEPLOY + 3, 104)], DEPLOY + 50, chain="0x8f"), Base([(DEPLOY + 3, 104)], DEPLOY + 50, chain="0x8f")
+        a.url, b.url = "https://rpc2.monad.xyz", "https://rpc3.monad.xyz"
+        rc, o = self.go([a, b])
+        self.assertEqual(rc, 0, o); self.assertIsNone(self.read("monad_anchors.jsonl")); self.assertIn("one operator", o)
+        c = Base([(DEPLOY + 3, 104)], DEPLOY + 50, chain="0x8f"); c.url = "https://infra.originstake.com/monad/evm"
+        self.setUp(); rc, o = self.go([a, b, c])  # rpc3 is passed over for the other operator
+        self.assertEqual([x["height"] for x in self.read("monad_anchors.jsonl") or []], [104])
+        self.assertEqual(record.operator("https://base-rpc.publicnode.com"), "publicnode.com")
+        self.assertEqual(record.operator("https://infra.originstake.com/monad/evm"), "originstake.com")
+
+    def test_a_height_both_legs_anchor_must_agree(self):
+        # security-ops 20:02Z M2 / security-ops-chain ANM3: the two legs compared; a mismatch shows no Monad anchor
+        with open(os.path.join(self.c, "base_anchors.jsonl"), "w") as fh:
+            fh.write(json.dumps({"height": 104, "base_checkpoint_id": "0x" + "11" * 32, "aton_notary_tx": "0x" + "22" * 32,
+                                 "base_anchor_tx": "0x" + "33" * 32, "base_block": 7}) + "\n")
+            from test_base import leaf, ntx
+            fh.write(json.dumps({"height": 108, "base_checkpoint_id": leaf(108), "aton_notary_tx": ntx(108),
+                                 "base_anchor_tx": "0x" + "44" * 32, "base_block": 8}) + "\n")
+        rc, o = self.go(Base([(DEPLOY + 3, 104), (DEPLOY + 9, 108), (DEPLOY + 11, 109)], DEPLOY + 50, chain="0x8f"))
+        self.assertEqual(rc, 0, o)
+        r = {x["height"]: x for x in self.read("receipts.jsonl") or [] if x.get("leg") == "monad"}
+        self.assertNotIn(104, r, "a mismatch shows no Monad anchor")
+        self.assertEqual((r[108]["compared"], r[109]["compared"]), (True, False))
+        f = [x for x in self.read("failures.jsonl") or [] if x.get("leg") == "compare"]
+        self.assertEqual([x["height"] for x in f], [104])
+
 if __name__ == "__main__":
     unittest.main()
