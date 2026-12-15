@@ -27,7 +27,7 @@ class Base:
             assert params[0] == "finalized"; return {"number": hex(self.finalized)}
         if method == "eth_getLogs":
             q = params[0]; lo, hi = int(q["fromBlock"], 16), int(q["toBlock"], 16)
-            assert q["address"] == ADDR and q["topics"] == [record.ANCHORED_TOPIC] and hi - lo < record.BASE_SPAN
+            assert q["address"] == ADDR and q["topics"] == [record.ANCHORED_TOPIC] and hi - lo < getattr(self, "span", record.BASE_SPAN)
             return [self.log(b, h) for b, h in self.events if lo <= b <= hi]
         if method == "eth_call":
             assert params[0]["to"] == ADDR and params[0]["data"][:10] == record.ID_OF and params[1] == "finalized"
@@ -176,6 +176,69 @@ class T(unittest.TestCase):
     def test_the_finalized_block_is_the_lower_of_the_two(self):
         self.go(101, [Base([(DEPLOY + 1, 101)], DEPLOY + 900), Base([(DEPLOY + 1, 101)], DEPLOY + 50)])
         self.assertEqual(self.read("base_cursor.json"), {"block": DEPLOY + 50})
+
+    def test_a_base_anchor_for_an_already_recorded_height_lands_in_receipts(self):
+        # 14 Dec: rows are recorded before the Base poster anchors them, and with no base_from they are not pending, so
+        # the Base tx must reach receipts.jsonl directly (row 105209 read 'not anchored yet' with its anchor on Base)
+        record.BASE_FROM = None
+        self.go(103, Base([], DEPLOY + 5))
+        self.go(104, Base([(DEPLOY + 7, 102)], DEPLOY + 9))
+        self.assertIsNotNone(self.read("receipts.jsonl"), "no base receipt written for 102")
+        self.assertEqual([(x["height"], x["base_anchor_tx"], x["base_block"], x["leg"]) for x in self.read("receipts.jsonl")],
+                         [(102, btx(102), DEPLOY + 7, "base")])
+        self.assertEqual({r["height"]: r["base_anchor_tx"] for r in self.rows()}[104], "not anchored yet")
+
+    def test_the_base_anchors_already_read_are_backfilled_into_receipts_once(self):
+        record.BASE_FROM = None
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 9))  # 102 recorded in this run: its row carries it, no receipt
+        self.assertTrue(os.path.exists(os.path.join(self.c, "base_receipts.json")), "no base_receipts.json mark written")
+        os.remove(os.path.join(self.c, "base_receipts.json"))  # a repo from before this change
+        with open(os.path.join(self.c, "base_anchors.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8}) + "\n")
+            fh.write(json.dumps({"height": 900, "base_anchor_tx": btx(900), "base_block": DEPLOY + 8}) + "\n")
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 20))
+        self.go(105, Base([(DEPLOY + 7, 102)], DEPLOY + 30))
+        self.assertEqual([(x["height"], x["base_anchor_tx"]) for x in self.read("receipts.jsonl")],
+                         [(102, btx(102)), (103, btx(103))])  # once each; 900 is not recorded yet, left to its row
+
+    def test_a_backfill_cut_short_never_writes_a_base_receipt_twice(self):
+        # renders-2 10:18Z LOW: a run killed after the backfill's receipts but before its mark reruns the backfill
+        record.BASE_FROM = None
+        self.go(105, Base([], DEPLOY + 5))
+        self.assertTrue(os.path.exists(os.path.join(self.c, "base_receipts.json")), "no base_receipts.json mark written")
+        os.remove(os.path.join(self.c, "base_receipts.json"))
+        with open(os.path.join(self.c, "base_anchors.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8}) + "\n")
+        with open(os.path.join(self.c, "receipts.jsonl"), "a") as fh:
+            fh.write(json.dumps({"height": 103, "base_anchor_tx": btx(103), "base_block": DEPLOY + 8, "leg": "base"}) + "\n")
+        self.go(105, Base([], DEPLOY + 20))
+        self.assertEqual([x["height"] for x in self.read("receipts.jsonl")], [103])
+
+    def test_a_126k_block_backlog_is_read_in_one_run_by_two_wide_rpcs(self):
+        # the coordinator 15 Dec (Shawn P0): the scan sat ~126k Base blocks behind at 100-block windows (drpc's cap); two RPCs
+        # that serve wide ranges (publicnode 10,000, BlockPI 5,000) read a window of the smaller, never skipping a block
+        record.BASE_CALLS = 60  # the shipped value (setUp narrows it for the older tests)
+        fin = DEPLOY + 126000
+        a, b = Base([(DEPLOY + 7, 101), (DEPLOY + 60000, 102), (fin - 3, 103)], fin), Base([(DEPLOY + 7, 101), (DEPLOY + 60000, 102), (fin - 3, 103)], fin)
+        a.span, b.span = 10000, 5000
+        rc, o = self.go(103, [a, b])
+        self.assertEqual(rc, 0, o)
+        self.assertEqual(self.read("base_cursor.json")["block"], fin, "the whole backlog in one run")
+        self.assertEqual([x["height"] for x in self.read("base_anchors.jsonl")], [101, 102, 103])
+        self.assertEqual(a.calls.count("eth_getLogs"), 1 + -(-126001 // 5000), "windows of the smaller span, plus the probe")
+
+    def test_a_narrow_rpc_in_the_pair_keeps_its_own_cap(self):
+        a, b = Base([(DEPLOY + 1, 101)], DEPLOY + 900), Base([(DEPLOY + 1, 101)], DEPLOY + 900)
+        a.span = 10000  # b has no span: the narrow default, so every window stays within it
+        rc, o = self.go(101, [a, b])
+        self.assertEqual(rc, 0, o); self.assertEqual(self.read("base_cursor.json")["block"], DEPLOY + 900)
+
+    def test_the_known_wide_rpcs_carry_their_caps(self):
+        caps = {u: getattr(r, "span", None) for u, r in zip(record.BASE_RPCS, record.base_rpcs())}
+        self.assertEqual(caps.get("https://base-rpc.publicnode.com"), 10000)
+        self.assertEqual(caps.get("https://base.public.blockpi.network/v1/rpc/public"), 5000)
+        self.assertEqual(caps.get("https://base.drpc.org"), record.BASE_SPAN)
+        self.assertEqual(record.BASE_RPCS[:2], ["https://base-rpc.publicnode.com", "https://base.public.blockpi.network/v1/rpc/public"])
 
     def test_no_contract_address_means_no_base_call(self):
         record.BASE_ANCHOR = None

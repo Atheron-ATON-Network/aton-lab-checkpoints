@@ -5,7 +5,7 @@ certified checkpoint it reproduces.
 Inputs: the publisher's package list (one JSON line per package it published, R39 section 2: height, kind full|delta,
 sha256, bytes, IPFS cid, the handoff-entries file's sha256 and cid (R39 4a), the certified checkpoint the package's state
 reproduces {height, id, state_root, epoch}, and for a delta its base_height) and this repo's checkpoint lines
-(checkpoints/28667/*.jsonl + receipts.jsonl) for each checkpoint's notary_tx, base_anchor_tx and base_block.
+(checkpoints/28667/*.jsonl + receipts.jsonl) for each checkpoint's notary_tx, base_anchor_tx, base_block and aton_receipt_tx.
 Output: manifests/28667/bootstrap.json (every package, newest first) and manifests/28667/<height>.json (each package).
 The manifest needs no key: a node trusts nothing in it. It checks each digest against the on-chain anchor and its
 resulting state root against the certified checkpoint (R39 RX1). Refused, nothing written: a malformed package line,
@@ -17,7 +17,8 @@ import datetime, glob, json, os, re, sys
 CHAIN_ID = 28667
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CID = re.compile(r"b[a-z2-7]{58,}")  # CIDv1, base32 lower ('bafy...')
-RECEIPTS = ("notary_tx", "base_anchor_tx", "base_block")
+PLACEHOLDERS = ("pending", "not anchored yet")
+RECEIPTS = ("notary_tx", "base_anchor_tx", "base_block", "aton_receipt_tx")  # v6.6: the third, AtonAnchorReceipt on 28667
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -34,7 +35,8 @@ def _checkpoints(repo):
         with open(rp) as fh:
             for l in fh:
                 r = json.loads(l)
-                if r["height"] in out: out[r["height"]].update({k: r[k] for k in RECEIPTS if k in r})
+                # a placeholder ('pending', 'not anchored yet') never replaces a receipt already read
+                if r["height"] in out: out[r["height"]].update({k: r[k] for k in RECEIPTS if k in r and r[k] not in PLACEHOLDERS})
     return out
 
 def _check(p, seen):

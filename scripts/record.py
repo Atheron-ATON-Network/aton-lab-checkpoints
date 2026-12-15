@@ -44,12 +44,16 @@ PENDING_FOR_S = 48 * 3600
 # once deployed; public RPCs only, tried in order per call
 BASE_ANCHOR = os.environ.get("ATON_BASE_ANCHOR", "").strip().lower() or None
 BASE_ANCHOR_FROM_BLOCK = int(os.environ["ATON_BASE_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_BASE_ANCHOR_FROM_BLOCK") else None
-BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
+BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.public.blockpi.network/v1/rpc/public,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
 BASE_CHAIN = "0x2105"  # 8453
 ANCHORED_TOPIC = "0xba6fa5dea6400fd3f16d05cd937a297f64cef648be1045ecd472456d19d0e3f7"  # keccak256("Anchored(uint64,bytes32,bytes32)")
 ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
 BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
-BASE_CALLS = 60  # windows a run: 6,000 blocks (~3.3 h of Base per 15-min run), the rest next run
+BASE_CALLS = 60  # windows a run: at 100 blocks 6,000 (~3.3 h of Base); at 5,000 (two wide RPCs) 300,000 (~7 days)
+# v6.7 (the coordinator 15 Dec, Shawn P0: the scan sat ~126k blocks behind): each RPC's eth_getLogs range cap, probed 15 Dec
+# ~04:0xZ with the AtonAnchor filter; a window is the SMALLER of the agreeing pair's, so no block is ever skipped
+BASE_RPC_SPAN = {"https://base-rpc.publicnode.com": 10000, "https://base.public.blockpi.network/v1/rpc/public": 5000}
+RANGES_A_RUN = 20  # v6.8: Base anchors whose range is filled a run (2 explorer reads each); the rest wait (base_ranges.json)
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
 RETRY_WAITS = (2, 4, 8)  # v6.4 (the coordinator 15:12Z): a 5xx or a dropped connection is retried 3 times, 14 s at most,
@@ -96,6 +100,62 @@ def anchor(h, sleep=None):
 class BaseUnread(Exception):
     pass
 
+# v6.6, the third receipt: AtonAnchorReceipt on 28667 (atheron-one-contracts dao/src/anchor/AtonAnchorReceipt.sol), sent by
+# its immutable receipt key; read from the Lab's logs route (the public route serves no eth_getLogs), and each event kept
+# only if it equals the Base anchor this repo already read from Base itself
+RECEIPT_CONTRACT = os.environ.get("ATON_RECEIPT_CONTRACT", "").strip().lower() or None
+RECEIPT_POSTER = os.environ.get("ATON_RECEIPT_POSTER", "").strip().lower() or None
+RECEIPT_FROM_BLOCK = int(os.environ["ATON_RECEIPT_FROM_BLOCK"]) if os.environ.get("ATON_RECEIPT_FROM_BLOCK") else None
+LOGS_RPC = os.environ.get("ATON_LAB_LOGS_RPC", "https://wallet-rpc-lab.aton-chain.com/wallet")
+RECEIPTED_TOPIC = "0x486dda5b766f254221fbd109e88ba24c6cab3ceae28bb32500a5bcfc268bc902"  # keccak256("Receipted(uint64,bytes32,address,bytes32,uint64)")
+RECEIPT_SPAN, RECEIPT_CALLS, RECEIPT_CONF = 1000, 20, 20  # blocks per eth_getLogs, windows a run, blocks kept back from the head
+
+def lab_logs(method, params):
+    try:
+        r = _get(LOGS_RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise BaseUnread("%s %s" % (LOGS_RPC, type(e).__name__))
+    if "result" not in r: raise BaseUnread("%s error %s" % (LOGS_RPC, str(r.get("error"))[:80]))
+    return r["result"]
+
+def read_receipts(rpc, cursor, base_by_h, at):
+    """Receipted events up to the head less RECEIPT_CONF: (kept, failures, new cursor block or None, note). An event whose
+    height has no Base anchor read yet stops the reading at its block (re-read next run); a mismatch is a failure."""
+    if RECEIPT_CONTRACT is None or RECEIPT_POSTER is None: return [], [], None, ""
+    lo = cursor + 1 if cursor is not None else RECEIPT_FROM_BLOCK
+    if lo is None: return [], [], None, "; receipts skipped: no receipt_from_block"
+    kept, fails, done = [], [], None
+    try:
+        top = int(rpc("eth_blockNumber", []), 16) - RECEIPT_CONF
+        for _ in range(RECEIPT_CALLS):
+            if lo > top: break
+            hi = min(lo + RECEIPT_SPAN - 1, top)
+            logs = rpc("eth_getLogs", [{"address": RECEIPT_CONTRACT, "topics": [RECEIPTED_TOPIC], "fromBlock": hex(lo), "toBlock": hex(hi)}])
+            got, bad, stop = [], [], None
+            for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x.get("logIndex", "0x0"), 16))):
+                t = [str(x).lower() for x in (lg.get("topics") or [])]
+                if str(lg.get("address", "")).lower() != RECEIPT_CONTRACT or not t or t[0] != RECEIPTED_TOPIC or lg.get("removed"): continue
+                blk, tx, data = int(lg["blockNumber"], 16), str(lg.get("transactionHash", "")).lower(), str(lg.get("data", "")).lower()
+                if len(t) != 4 or not all(map(_hex32, t[1:])) or not _hex32(tx) or len(data) != 130:
+                    bad.append({"height": None, "leg": "receipt", "reason": "a malformed Receipted log", "aton_receipt_tx": tx, "seen_at": at}); continue
+                h, poster = int(t[1], 16), "0x" + t[3][-40:]
+                cid, bblock = "0x" + data[2:66], int(data[66:], 16)
+                b = base_by_h.get(h)
+                if poster != RECEIPT_POSTER: why = "sent by %s, not the receipt key" % poster
+                elif b is None: stop = blk; break
+                elif (b["base_anchor_tx"], b["base_block"], b.get("base_checkpoint_id")) != (t[2], bblock, cid):
+                    why = "does not equal the Base anchor read from Base (tx %s block %s)" % (b["base_anchor_tx"], b["base_block"])
+                else:
+                    got.append({"height": h, "aton_receipt_tx": tx, "aton_receipt_block": blk, "base_anchor_tx": t[2], "read_at": at}); continue
+                bad.append({"height": h, "leg": "receipt", "reason": "Receipted " + why, "aton_receipt_tx": tx, "seen_at": at})
+            if stop is not None:
+                kept += [g for g in got if g["aton_receipt_block"] < stop]; fails += [x for x in bad]
+                return kept, fails, stop - 1, "; receipts wait at 28667 block %d (its Base anchor not read yet)" % stop
+            kept += got; fails += bad; done, lo = hi, hi + 1
+    except (BaseUnread, KeyError, TypeError, ValueError) as e:
+        return kept, fails, done, "; receipts unread (%s), cursor kept" % e
+    return kept, fails, done, ""
+
 def _rpc(u, method, params):
     """One JSON-RPC call to ONE Base RPC; BaseUnread if it does not answer."""
     try:
@@ -105,9 +165,14 @@ def _rpc(u, method, params):
     if "result" not in r: raise BaseUnread("%s error %s" % (u, str(r.get("error"))[:80]))
     return r["result"]
 
+class _Rpc:
+    """One public Base RPC: called as (method, params) -> result; .span its eth_getLogs range cap."""
+    def __init__(self, url): self.url, self.span = url, BASE_RPC_SPAN.get(url, BASE_SPAN)
+    def __call__(self, method, params): return _rpc(self.url, method, params)
+
 def base_rpcs():
-    """The public Base RPCs, each a callable (method, params) -> result."""
-    return [lambda m, p, u=u: _rpc(u, m, p) for u in BASE_RPCS]
+    """The public Base RPCs, in order."""
+    return [_Rpc(u) for u in BASE_RPCS]
 
 def _hex32(v):
     return isinstance(v, str) and len(v) == 66 and v.startswith("0x") and all(c in "0123456789abcdef" for c in v[2:].lower())
@@ -143,13 +208,13 @@ def read_base(rpcs, cursor, at):
     if len(ok) < 2:
         return [], [], None, "; Base unread: fewer than two RPCs answered as Base (%d not Base), its cursor kept" % wrong
     (a, ta), (b, tb) = ok
-    top = min(ta, tb)
+    top, span = min(ta, tb), min(getattr(a, "span", BASE_SPAN), getattr(b, "span", BASE_SPAN))
     lo = cursor + 1 if cursor is not None else BASE_ANCHOR_FROM_BLOCK
     if lo is None: return [], [], None, "; Base leg skipped: no ATON_BASE_ANCHOR_FROM_BLOCK"
     evs, fails, done, note = [], [], None, ""
     for _ in range(BASE_CALLS):
         if lo > top or len(evs) >= BASE_EVENTS: break
-        hi = min(lo + BASE_SPAN - 1, top)
+        hi = min(lo + span - 1, top)
         try:
             la = _logs(a, lo, hi)
             if la != _logs(b, lo, hi):
@@ -257,6 +322,11 @@ CONFIG = {  # anchors.json key -> (env, the module setting, its check)
                     and all(c in "0123456789abcdef" for c in v[2:].lower())),
     "base_anchor_from_block": ("ATON_BASE_ANCHOR_FROM_BLOCK", "BASE_ANCHOR_FROM_BLOCK",
                                lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+    "receipt_contract": ("ATON_RECEIPT_CONTRACT", "RECEIPT_CONTRACT", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                         and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "receipt_poster": ("ATON_RECEIPT_POSTER", "RECEIPT_POSTER", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                       and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "receipt_from_block": ("ATON_RECEIPT_FROM_BLOCK", "RECEIPT_FROM_BLOCK", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
 }
 
 def _settings(repo):
@@ -277,7 +347,58 @@ def _settings(repo):
         if not os.environ.get(env): globals()[name] = v.lower() if isinstance(v, str) else v
     return None
 
-def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None):
+def _base_ranges(d, bevs, newest_h, anchor, at):
+    """v6.8 (Shawn 11 Dec 11:19Z (2)): one Base anchor covers a range of checkpoints. For each Base anchor this repo read from
+    Base itself, the explorer's verified 'base' object at its height names the range [from, to], INCLUSIVE (live 15 Dec:
+    115228 in [114961, 115228], 115229 in [115229, 115411]); every height in it gets a Base receipt in receipts.jsonl, kept
+    only if the explorer's to, tx, block and root equal the anchor read from Base, its 'from' equals the PREVIOUS Base
+    anchor's height + 1 by this repo's ledger (Base-read data, the reviewer 06:50Z MED and security-ops P1), and a height
+    inside names the same tx and range. The ledger's first anchor, with no previous one read, covers its own height only. At most RANGES_A_RUN a run; the rest, an unread explorer, or a range above
+    the newest recorded height wait in base_ranges.json. The first run queues every anchor already in the ledger.
+    Returns the failure lines."""
+    ba_p, wr_p, rp = os.path.join(d, "base_anchors.jsonl"), os.path.join(d, "base_ranges.json"), os.path.join(d, "receipts.jsonl")
+    ledger = {}
+    if os.path.exists(ba_p):
+        with open(ba_p) as fh:
+            for l in fh:
+                if l.strip(): e = json.loads(l); ledger[e["height"]] = e
+    for e in bevs: ledger[e["height"]] = e
+    state = _load(wr_p, None)
+    wait = sorted(set((state or {}).get("wait", []) if state is not None else ledger) | {e["height"] for e in bevs})
+    have = set()
+    if os.path.exists(rp):
+        with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
+    out, fails, keep, done = [], [], [], 0
+    heights = sorted(ledger)
+    for top in wait:
+        e = ledger.get(top)
+        if e is None: continue
+        if top > newest_h or done >= RANGES_A_RUN: keep.append(top); continue
+        done += 1
+        b = ((anchor(top) or {}).get("base") or {})
+        if b.get("status") != "verified": keep.append(top); continue
+        prev = max((h for h in heights if h < top), default=None)
+        ef = b.get("from")
+        f = top if prev is None else prev + 1  # the start by the ledger alone
+        ok = (b.get("to") == top and str(b.get("tx", "")).lower() == e["base_anchor_tx"] and b.get("block") == e["base_block"]
+              and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f))
+        if ok:
+            mid = ((anchor((f + top) // 2) or {}).get("base") or {})
+            if mid.get("status") != "verified": keep.append(top); continue
+            ok = str(mid.get("tx", "")).lower() == e["base_anchor_tx"] and mid.get("from") == ef and mid.get("to") == top
+        if not ok:
+            fails.append({"height": top, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger %s): %s"
+                          % (f, json.dumps({k: b.get(k) for k in ("from", "to", "tx", "block", "base_root")})), "seen_at": at})
+            continue
+        for h in range(f, top + 1):
+            if h not in have:
+                out.append({"height": h, "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"], "base_root": e["base_checkpoint_id"],
+                            "base_range": [f, top], "filled_at": at, "leg": "base"}); have.add(h)
+    _append(rp, out)
+    _write(wr_p, {"wait": keep, "updated_at": at})
+    return fails
+
+def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs):
     bad = _settings(repo)
     if bad:
         print("STOP: " + bad + "; nothing written", file=out); return 5
@@ -397,13 +518,52 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
                     rx = dict(rx, notary_tx="does not verify: %s" % x["_notary_fail"])
                     filled.append(dict(height=h, filled_at=at, final=True, **rx)); continue
             if rx and all(v != "pending" for v in rx.values()):
-                filled.append(dict(height=h, filled_at=at, **rx))
+                # only what landed: a leg not started ('not anchored yet') is no receipt, and written after that leg's own
+                # line it would contradict it (15 Dec: 116283's Notary fill after its Base range receipt)
+                filled.append(dict(height=h, filled_at=at, **{k: v for k, v in rx.items() if v != NOT_YET}))
             elif x is None or not isinstance(x.get("recorded_time"), int) or _age_ok(x["recorded_time"], at):
                 still.append(h)
     _append(os.path.join(d, "receipts.jsonl"), filled)
     fails = [{"height": it["height"], "leg": "notary", "reason": it["_notary_fail"], "seen_at": at} for it in items + late if it.get("_notary_fail")]
     _append(os.path.join(d, "failures.jsonl"), fails + fail_reads + bfails)
+    # v6.5 (14 Dec): a Base anchor for a height already recorded (its row written in an earlier run) goes to receipts.jsonl
+    # at once; rows are recorded before the poster anchors them, and a row not pending would never carry it. Once, the
+    # Base anchors read before this change are backfilled the same way (base_receipts.json marks it done).
+    if BASE_ANCHOR is not None and (latest is not None or rows):
+        newest_h = last if latest is not None else rows[-1]["height"]
+        ba_p, br_p = os.path.join(d, "base_anchors.jsonl"), os.path.join(d, "base_receipts.json")
+        earlier = []
+        if not os.path.exists(br_p) and os.path.exists(ba_p):
+            with open(ba_p) as fh: earlier = [json.loads(l) for l in fh if l.strip()]
+            rp = os.path.join(d, "receipts.jsonl")  # a backfill cut short before its mark: never twice (renders-2 10:18Z)
+            if os.path.exists(rp):
+                with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
+                earlier = [e for e in earlier if e["height"] not in have]
+        this_run = {r["height"] for r in rows + late_rows} | {f["height"] for f in filled}  # those carry it already
+        base_filled = [{"height": e["height"], "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"],
+                        "filled_at": at, "leg": "base"}
+                       for e in earlier + bevs if e["height"] <= newest_h and not (e in bevs and e["height"] in this_run)]
+        _append(os.path.join(d, "receipts.jsonl"), base_filled)
+        if not os.path.exists(br_p): _write(br_p, {"backfilled_at": at, "count": len(earlier)})
+    if BASE_ANCHOR is not None and (latest is not None or rows):
+        rfails = _base_ranges(d, bevs, last if latest is not None else rows[-1]["height"], anchor, at)
+        _append(os.path.join(d, "failures.jsonl"), rfails)
     _append(os.path.join(d, "base_anchors.jsonl"), bevs)
+    # v6.6: the third receipt, each matched against the Base anchors read from Base (the ledger + this run's)
+    rcur_p = os.path.join(d, "receipt_cursor.json"); rnote, revs = "", []
+    if RECEIPT_CONTRACT is not None:
+        base_by_h = {}
+        ba_p = os.path.join(d, "base_anchors.jsonl")
+        if os.path.exists(ba_p):
+            with open(ba_p) as fh:
+                for l in fh:
+                    if l.strip(): e = json.loads(l); base_by_h[e["height"]] = e
+        revs, rfails, rdone, rnote = read_receipts(lab_logs, (_load(rcur_p, None) or {}).get("block"), base_by_h, at)
+        _append(os.path.join(d, "aton_receipts.jsonl"), revs)
+        _append(os.path.join(d, "receipts.jsonl"), [{"height": e["height"], "aton_receipt_tx": e["aton_receipt_tx"],
+                                                     "aton_receipt_block": e["aton_receipt_block"], "filled_at": at, "leg": "receipt"} for e in revs])
+        _append(os.path.join(d, "failures.jsonl"), rfails)
+        if rdone is not None: _write(rcur_p, {"block": rdone})
     still += [r["height"] for r in rows + late_rows if any(r[k] == "pending" for k in RECEIPTS)]
     _write(og_p, kept)  # always: once seeded from gaps.jsonl, a rerun must never seed (and record late) again
     _write(pend_p, sorted(set(still)))
@@ -415,7 +575,7 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     if latest is not None or rows: _write(cur_p, {"height": last if latest is not None else rows[-1]["height"]})
     print("recorded %d checkpoint(s) up to %s, %d late from re-read gaps, %d receipt(s) filled, %d pending, %d new gap(s), %d gap(s) open, %d Base anchor(s) read%s" %
           (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(late_rows), len(filled), len(set(still)), len(gaps), len(kept),
-           len(bevs), bnote), file=out)
+           len(bevs), bnote + ("; %d ATON receipt(s)" % len(revs) if RECEIPT_CONTRACT is not None else "") + rnote), file=out)
     return 0
 
 def _age_s(stamp, at):
