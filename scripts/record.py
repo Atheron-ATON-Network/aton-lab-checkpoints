@@ -44,12 +44,15 @@ PENDING_FOR_S = 48 * 3600
 # once deployed; public RPCs only, tried in order per call
 BASE_ANCHOR = os.environ.get("ATON_BASE_ANCHOR", "").strip().lower() or None
 BASE_ANCHOR_FROM_BLOCK = int(os.environ["ATON_BASE_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_BASE_ANCHOR_FROM_BLOCK") else None
-BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
+BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.public.blockpi.network/v1/rpc/public,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
 BASE_CHAIN = "0x2105"  # 8453
 ANCHORED_TOPIC = "0xba6fa5dea6400fd3f16d05cd937a297f64cef648be1045ecd472456d19d0e3f7"  # keccak256("Anchored(uint64,bytes32,bytes32)")
 ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
 BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
-BASE_CALLS = 60  # windows a run: 6,000 blocks (~3.3 h of Base per 15-min run), the rest next run
+BASE_CALLS = 60  # windows a run: at 100 blocks 6,000 (~3.3 h of Base); at 5,000 (two wide RPCs) 300,000 (~7 days)
+# v6.7 (the coordinator 15 Dec, Shawn P0: the scan sat ~126k blocks behind): each RPC's eth_getLogs range cap, probed 15 Dec
+# 18:xxZ with the AtonAnchor filter; a window is the SMALLER of the agreeing pair's, so no block is ever skipped
+BASE_RPC_SPAN = {"https://base-rpc.publicnode.com": 10000, "https://base.public.blockpi.network/v1/rpc/public": 5000}
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
 def _get(url, body=None):
@@ -149,9 +152,14 @@ def _rpc(u, method, params):
     if "result" not in r: raise BaseUnread("%s error %s" % (u, str(r.get("error"))[:80]))
     return r["result"]
 
+class _Rpc:
+    """One public Base RPC: called as (method, params) -> result; .span its eth_getLogs range cap."""
+    def __init__(self, url): self.url, self.span = url, BASE_RPC_SPAN.get(url, BASE_SPAN)
+    def __call__(self, method, params): return _rpc(self.url, method, params)
+
 def base_rpcs():
-    """The public Base RPCs, each a callable (method, params) -> result."""
-    return [lambda m, p, u=u: _rpc(u, m, p) for u in BASE_RPCS]
+    """The public Base RPCs, in order."""
+    return [_Rpc(u) for u in BASE_RPCS]
 
 def _hex32(v):
     return isinstance(v, str) and len(v) == 66 and v.startswith("0x") and all(c in "0123456789abcdef" for c in v[2:].lower())
@@ -187,13 +195,13 @@ def read_base(rpcs, cursor, at):
     if len(ok) < 2:
         return [], [], None, "; Base unread: fewer than two RPCs answered as Base (%d not Base), its cursor kept" % wrong
     (a, ta), (b, tb) = ok
-    top = min(ta, tb)
+    top, span = min(ta, tb), min(getattr(a, "span", BASE_SPAN), getattr(b, "span", BASE_SPAN))
     lo = cursor + 1 if cursor is not None else BASE_ANCHOR_FROM_BLOCK
     if lo is None: return [], [], None, "; Base leg skipped: no ATON_BASE_ANCHOR_FROM_BLOCK"
     evs, fails, done, note = [], [], None, ""
     for _ in range(BASE_CALLS):
         if lo > top or len(evs) >= BASE_EVENTS: break
-        hi = min(lo + BASE_SPAN - 1, top)
+        hi = min(lo + span - 1, top)
         try:
             la = _logs(a, lo, hi)
             if la != _logs(b, lo, hi):
