@@ -34,6 +34,10 @@ PAGE = 100
 NOTARY_FROM = int(os.environ["ATON_NOTARY_FROM"]) if os.environ.get("ATON_NOTARY_FROM") else None
 BASE_FROM = int(os.environ["ATON_BASE_FROM"]) if os.environ.get("ATON_BASE_FROM") else None
 NOT_YET = "not anchored yet"
+# v7.1: each leg's public link in the day files (the coordinator 16 Dec 16:40Z (A))
+BASE_TX_URL, NOTARY_TX_URL = "https://basescan.org/tx/", "https://explorer.aton-chain.com/lab/tx/"
+MONAD_TX_URL = os.environ.get("ATON_MONAD_TX_URL", "https://monadscan.com/tx/")
+MONAD_FIELDS = ("monad_anchor_tx", "monad_block", "monad_covered_by", "monad_link")
 PENDING_MARK = "\x00pending"  # a leg kept pending whatever its start (a does_not_verify read, or an unread answer)
 MAX_PAGES = 30
 BACKFILL_PAGES = 10
@@ -309,9 +313,26 @@ def _receipts(it):
         else: out[k] = "pending"
     return out
 
+def _is_tx(v):
+    return isinstance(v, str) and len(v) == 66 and v[:2] == "0x"
+
+def _links(r):
+    """v7.1: the covered_by and link fields a line carries for each leg, from its tx fields; a placeholder stays one."""
+    out = {}
+    b = r.get("base_anchor_tx")
+    if "base_covered_by" not in r or not isinstance(r.get("base_covered_by"), int):
+        out["base_covered_by"] = r["height"] if _is_tx(b) else b
+    out["base_link"] = BASE_TX_URL + b if _is_tx(b) else b
+    n = r.get("notary_tx")
+    out["notary_link"] = NOTARY_TX_URL + n if _is_tx(n) else n
+    m = r.get("monad_anchor_tx", NOT_YET)
+    if "monad_anchor_tx" not in r: out.update({k: NOT_YET for k in MONAD_FIELDS})
+    else: out["monad_link"] = MONAD_TX_URL + m if _is_tx(m) else m
+    return out
+
 def _row(it, read_at):
     r = {k: it[k] for k in KEEP if k in it}
-    r.update(_receipts(it)); r.update({"chainId": CHAIN_ID, "read_at": read_at})
+    r.update(_receipts(it)); r.update(_links(r)); r.update({"chainId": CHAIN_ID, "read_at": read_at})
     if isinstance(it.get("notary_anchored_at"), int): r["notary_anchored_at"] = it["notary_anchored_at"]
     if isinstance(it.get("notary_not_checked"), str): r["notary_not_checked"] = it["notary_not_checked"]
     return r
@@ -328,6 +349,64 @@ def _append(p, rows):
     if not rows: return
     with open(p, "a") as fh:
         for r in rows: fh.write(json.dumps(r, sort_keys=True) + "\n")
+
+def _fills(line):
+    """The day-file fields one receipts.jsonl line lands: real values only (a placeholder never replaces a receipt)."""
+    f = {}
+    if _is_tx(line.get("base_anchor_tx")):
+        top = (line.get("base_range") or [None, line["height"]])[1]
+        f.update(base_anchor_tx=line["base_anchor_tx"], base_block=line.get("base_block"), base_covered_by=top,
+                 base_link=BASE_TX_URL + line["base_anchor_tx"])
+    if _is_tx(line.get("notary_tx")):
+        f.update(notary_tx=line["notary_tx"], notary_link=NOTARY_TX_URL + line["notary_tx"])
+    elif isinstance(line.get("notary_tx"), str) and line["notary_tx"].startswith("does not verify"):
+        f.update(notary_tx=line["notary_tx"], notary_link=line["notary_tx"])
+    if _is_tx(line.get("monad_anchor_tx")):
+        f.update(monad_anchor_tx=line["monad_anchor_tx"], monad_block=line.get("monad_block"), monad_covered_by=line["height"],
+                 monad_link=MONAD_TX_URL + line["monad_anchor_tx"])
+    if _is_tx(line.get("aton_receipt_tx")):
+        f.update(aton_receipt_tx=line["aton_receipt_tx"], aton_receipt_block=line.get("aton_receipt_block"))
+    return f
+
+def _fill_days(d, lines):
+    """v7.1: fold receipts into their day-file lines IN PLACE (receipts.jsonl stays the append-only log; git keeps every
+    earlier version). Only day files whose height span meets an update are read and rewritten."""
+    upd = {}
+    for l in lines:
+        f = _fills(l)
+        if f: upd.setdefault(l["height"], {}).update(f)
+    if not upd: return 0
+    lo, hi, n = min(upd), max(upd), 0
+    for name in sorted(os.listdir(d)):
+        if not (name[:4].isdigit() and name.endswith(".jsonl")): continue
+        p = os.path.join(d, name)
+        with open(p) as fh: rows = [json.loads(l) for l in fh if l.strip()]
+        if not rows or rows[-1].get("height", -1) < lo or rows[0].get("height", hi + 1) > hi:
+            if not any(lo <= r.get("height", -1) <= hi for r in rows): continue
+        changed = False
+        for r in rows:
+            f = upd.get(r.get("height"))
+            if f:
+                for k, v in f.items():
+                    if r.get(k) != v: r[k] = v; changed = True
+                for k, v in _links(r).items():
+                    if k not in f and r.get(k) != v: r[k] = v; changed = True
+        if changed:
+            with open(p + ".new", "w") as fh:
+                for r in rows: fh.write(json.dumps(r, sort_keys=True) + "\n")
+            os.replace(p + ".new", p); n += 1
+    return n
+
+def _newest(d, ledger, at_tx, url):
+    p = os.path.join(d, ledger)
+    if not os.path.exists(p): return NOT_YET
+    last = None
+    with open(p) as fh:
+        for l in fh:
+            if l.strip(): last = json.loads(l)
+    if not last: return NOT_YET
+    tx = last.get(at_tx)
+    return {"height": last["height"], "tx": tx, "block": last.get(at_tx.replace("anchor_tx", "block")), "link": url + tx}
 
 def _day(r):
     t = r.get("recorded_time")
@@ -453,6 +532,10 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     d = os.path.join(repo, "checkpoints", str(CHAIN_ID)); os.makedirs(d, exist_ok=True)
     latest_p, pend_p, cur_p = os.path.join(d, "latest.json"), os.path.join(d, "pending.json"), os.path.join(d, "cursor.json")
     latest = _load(latest_p, None)
+    rcp_p, df_p = os.path.join(d, "receipts.jsonl"), os.path.join(d, "days_filled.json")
+    rcp_n0 = 0  # v7.1: where receipts.jsonl ended before this run (all of it once, for the backfill)
+    if os.path.exists(rcp_p) and os.path.exists(df_p):
+        with open(rcp_p) as fh: rcp_n0 = sum(1 for _ in fh)
     cursor = _load(cur_p, None)
     # 1. the items to record: the newest only on the first run, else forward from the last height
     if latest is None:
@@ -633,7 +716,22 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     still += [r["height"] for r in rows + late_rows if any(r[k] == "pending" for k in RECEIPTS)]
     _write(og_p, kept)  # always: once seeded from gaps.jsonl, a rerun must never seed (and record late) again
     _write(pend_p, sorted(set(still)))
-    if rows: _write(latest_p, rows[-1])
+    # v7.1: every receipt landed since the run began (or, once, every one ever) folded into its day-file line
+    landed = []
+    if os.path.exists(rcp_p):
+        with open(rcp_p) as fh:
+            for i, l in enumerate(fh):
+                if i >= rcp_n0 and l.strip(): landed.append(json.loads(l))
+    days_rewritten = _fill_days(d, landed)
+    if not os.path.exists(df_p): _write(df_p, {"backfilled_at": at, "receipts": len(landed)})
+    if rows or latest is not None:
+        L = dict(rows[-1] if rows else latest)
+        L["newest_base"] = _newest(d, "base_anchors.jsonl", "base_anchor_tx", BASE_TX_URL)
+        L["newest_monad"] = _newest(d, "monad_anchors.jsonl", "monad_anchor_tx", MONAD_TX_URL)
+        nt = [x for x in landed if _is_tx(x.get("notary_tx"))]
+        if nt: L["newest_notary"] = {"height": nt[-1]["height"], "tx": nt[-1]["notary_tx"], "link": NOTARY_TX_URL + nt[-1]["notary_tx"]}
+        elif isinstance((latest or {}).get("newest_notary"), dict): L["newest_notary"] = latest["newest_notary"]
+        if rows or L != latest: _write(latest_p, L)
     if BASE_ANCHOR is not None:
         newest_h = last if latest is not None else rows[-1]["height"]
         _write(bk_p, {k: v for k, v in known.items() if int(k) in set(still) or int(k) > newest_h})
