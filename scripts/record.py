@@ -46,6 +46,15 @@ BASE_ANCHOR = os.environ.get("ATON_BASE_ANCHOR", "").strip().lower() or None
 BASE_ANCHOR_FROM_BLOCK = int(os.environ["ATON_BASE_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_BASE_ANCHOR_FROM_BLOCK") else None
 BASE_RPCS = [u.strip() for u in os.environ.get("ATON_BASE_RPCS", "https://base-rpc.publicnode.com,https://base.public.blockpi.network/v1/rpc/public,https://base.drpc.org,https://mainnet.base.org").split(",") if u.strip()]
 BASE_CHAIN = "0x2105"  # 8453
+# v7, the Monad leg (Shawn 12 Dec; the coordinator 15 Dec 19:09Z (C)): the same AtonAnchor contract on Monad mainnet, read
+# from Monad itself exactly as Base is; set by anchors.json monad_anchor + monad_anchor_from_block once deployed
+MONAD_ANCHOR = os.environ.get("ATON_MONAD_ANCHOR", "").strip().lower() or None
+MONAD_ANCHOR_FROM_BLOCK = int(os.environ["ATON_MONAD_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_MONAD_ANCHOR_FROM_BLOCK") else None
+MONAD_RPCS = [u.strip() for u in os.environ.get("ATON_MONAD_RPCS", "https://rpc2.monad.xyz,https://infra.originstake.com/monad/evm,https://monad-mainnet.drpc.org,https://rpc.ankr.com/monad_mainnet,https://rpc3.monad.xyz,https://rpc.monad.xyz").split(",") if u.strip()]
+MONAD_CHAIN = "0x8f"  # 143
+# eth_getLogs caps, probed 15 Dec 19:1xZ / 22:4xZ; the agreeing pair is always two OPERATORS (security-ops 20:02Z M1):
+# monad.xyz, originstake.com, drpc.org, ankr.com
+MONAD_RPC_SPAN = {"https://rpc2.monad.xyz": 10000, "https://rpc3.monad.xyz": 1000, "https://infra.originstake.com/monad/evm": 1000}
 ANCHORED_TOPIC = "0xba6fa5dea6400fd3f16d05cd937a297f64cef648be1045ecd472456d19d0e3f7"  # keccak256("Anchored(uint64,bytes32,bytes32)")
 ID_OF = "0xa31b5de5"  # keccak256("idOf(uint64)")[:4]
 BASE_SPAN = 100  # Base blocks per eth_getLogs: the free public RPCs' cap (drpc 100; probed 9 Dec 17:2xZ)
@@ -166,73 +175,87 @@ def _rpc(u, method, params):
     return r["result"]
 
 class _Rpc:
-    """One public Base RPC: called as (method, params) -> result; .span its eth_getLogs range cap."""
-    def __init__(self, url): self.url, self.span = url, BASE_RPC_SPAN.get(url, BASE_SPAN)
+    """One public RPC: called as (method, params) -> result; .span its eth_getLogs range cap."""
+    def __init__(self, url, spans=None): self.url, self.span = url, (BASE_RPC_SPAN if spans is None else spans).get(url, BASE_SPAN)
     def __call__(self, method, params): return _rpc(self.url, method, params)
+
+def operator(url):
+    """Who runs an RPC, by its registered domain (the host's last two labels): two RPCs of one operator are one word."""
+    host = urllib.parse.urlparse(url).hostname or ""
+    return ".".join(host.split(".")[-2:])
 
 def base_rpcs():
     """The public Base RPCs, in order."""
     return [_Rpc(u) for u in BASE_RPCS]
 
+def monad_rpcs():
+    """The public Monad RPCs, in order."""
+    return [_Rpc(u, MONAD_RPC_SPAN) for u in MONAD_RPCS]
+
 def _hex32(v):
     return isinstance(v, str) and len(v) == 66 and v.startswith("0x") and all(c in "0123456789abcdef" for c in v[2:].lower())
 
-def _logs(rpc, lo, hi):
+def _logs(rpc, lo, hi, addr=None):
     """The window's Anchored logs from one RPC, each as its fields (sorted), for comparing two RPCs' answers."""
     out = []
-    for lg in rpc("eth_getLogs", [{"address": BASE_ANCHOR, "topics": [ANCHORED_TOPIC], "fromBlock": hex(lo), "toBlock": hex(hi)}]):
+    addr = BASE_ANCHOR if addr is None else addr
+    for lg in rpc("eth_getLogs", [{"address": addr, "topics": [ANCHORED_TOPIC], "fromBlock": hex(lo), "toBlock": hex(hi)}]):
         t = [str(x).lower() for x in (lg.get("topics") or [])]
-        if str(lg.get("address", "")).lower() != BASE_ANCHOR or not t or t[0] != ANCHORED_TOPIC or lg.get("removed"): continue
+        if str(lg.get("address", "")).lower() != addr or not t or t[0] != ANCHORED_TOPIC or lg.get("removed"): continue
         out.append((tuple(t), str(lg.get("data", "")).lower(), str(lg.get("transactionHash", "")).lower(),
                     str(lg.get("blockNumber", "")), str(lg.get("logIndex", "0x0"))))
     return sorted(out)
 
-def read_base(rpcs, cursor, at):
+def read_base(rpcs, cursor, at, addr=None, chain=None, from_block=None, name="Base"):
     """Anchored events from Base up to its finalized block: (events, failures, new cursor block or None, note).
     TWO public RPCs (the first two that answer as Base) must agree, so one wrong or hostile RPC cannot write the repo
     (the reviewer 16:15Z MEDIUM): the finalized block is the lower of theirs, each window's logs must be EQUAL from both,
     and idOf is re-checked on the SECOND, never on the RPC the logs came from alone. A window is all or nothing; an
     unreadable or disputed window ends the reading there, keeping the windows already read."""
-    if BASE_ANCHOR is None: return [], [], None, ""
-    ok, wrong = [], 0
+    if name == "Base": addr, chain, from_block = BASE_ANCHOR, BASE_CHAIN, BASE_ANCHOR_FROM_BLOCK  # the Base leg as before
+    if addr is None: return [], [], None, ""
+    ok, wrong, same = [], 0, 0
     for r in rpcs:
+        if ok and getattr(r, "url", None) and getattr(ok[0][0], "url", None) and operator(r.url) == operator(ok[0][0].url):
+            same += 1; continue  # the pair is two operators, never one party's word twice (security-ops 20:02Z M1)
         try:
-            if r("eth_chainId", []) != BASE_CHAIN: wrong += 1; continue
+            if r("eth_chainId", []) != chain: wrong += 1; continue
             t = int(r("eth_getBlockByNumber", ["finalized", False])["number"], 16)
             # it must serve eth_getLogs too (mainnet.base.org answers 429 to it from here)
-            r("eth_getLogs", [{"address": BASE_ANCHOR, "topics": [ANCHORED_TOPIC], "fromBlock": hex(t), "toBlock": hex(t)}])
+            r("eth_getLogs", [{"address": addr, "topics": [ANCHORED_TOPIC], "fromBlock": hex(t), "toBlock": hex(t)}])
             ok.append((r, t))
         except (BaseUnread, KeyError, TypeError, ValueError):
             continue
         if len(ok) == 2: break
     if len(ok) < 2:
-        return [], [], None, "; Base unread: fewer than two RPCs answered as Base (%d not Base), its cursor kept" % wrong
+        return [], [], None, "; %s unread: fewer than two RPCs answered as %s (%d not %s%s), its cursor kept" % (
+            name, name, wrong, name, ", %d passed over as one operator" % same if same else "")
     (a, ta), (b, tb) = ok
     top, span = min(ta, tb), min(getattr(a, "span", BASE_SPAN), getattr(b, "span", BASE_SPAN))
-    lo = cursor + 1 if cursor is not None else BASE_ANCHOR_FROM_BLOCK
-    if lo is None: return [], [], None, "; Base leg skipped: no ATON_BASE_ANCHOR_FROM_BLOCK"
+    lo = cursor + 1 if cursor is not None else from_block
+    if lo is None: return [], [], None, "; %s leg skipped: no anchor_from_block" % name
     evs, fails, done, note = [], [], None, ""
     for _ in range(BASE_CALLS):
         if lo > top or len(evs) >= BASE_EVENTS: break
         hi = min(lo + span - 1, top)
         try:
-            la = _logs(a, lo, hi)
-            if la != _logs(b, lo, hi):
-                note = "; Base window %d-%d DISPUTED: two RPCs gave different logs, its cursor kept" % (lo, hi); break
+            la = _logs(a, lo, hi, addr)
+            if la != _logs(b, lo, hi, addr):
+                note = "; " + name + " window %d-%d DISPUTED: two RPCs gave different logs, its cursor kept" % (lo, hi); break
             got, bad = [], []
             for t, data, tx, blk, li in la:
                 if len(t) != 3 or not all(map(_hex32, t[1:])) or not _hex32(data) or not _hex32(tx):
-                    bad.append({"height": int(t[1], 16) if len(t) > 1 and _hex32(t[1]) else None, "leg": "base",
+                    bad.append({"height": int(t[1], 16) if len(t) > 1 and _hex32(t[1]) else None, "leg": name.lower(),
                                 "reason": "a malformed Anchored log", "base_anchor_tx": tx, "seen_at": at}); continue
                 h, leaf = int(t[1], 16), t[2]
-                stored = str(b("eth_call", [{"to": BASE_ANCHOR, "data": ID_OF + "%064x" % h}, "finalized"])).lower()
+                stored = str(b("eth_call", [{"to": addr, "data": ID_OF + "%064x" % h}, "finalized"])).lower()
                 if stored != leaf:
-                    bad.append({"height": h, "leg": "base", "reason": "Base idOf(%d) is %s, the event says %s" % (h, stored, leaf),
+                    bad.append({"height": h, "leg": name.lower(), "reason": "%s idOf(%d) is %s, the event says %s" % (name, h, stored, leaf),
                                 "base_anchor_tx": tx, "seen_at": at}); continue
                 got.append({"height": h, "base_checkpoint_id": leaf, "aton_notary_tx": data, "base_anchor_tx": tx,
                             "base_block": int(blk, 16), "base_log_index": int(li, 16), "read_at": at})
         except (BaseUnread, KeyError, TypeError, ValueError) as e:
-            note = "; Base unread at block %d (%s)" % (lo, e); break
+            note = "; %s unread at block %d (%s)" % (name, lo, e); break
         evs += got; fails += bad; done, lo = hi, hi + 1
     return evs, fails, done, note
 
@@ -322,6 +345,10 @@ CONFIG = {  # anchors.json key -> (env, the module setting, its check)
                     and all(c in "0123456789abcdef" for c in v[2:].lower())),
     "base_anchor_from_block": ("ATON_BASE_ANCHOR_FROM_BLOCK", "BASE_ANCHOR_FROM_BLOCK",
                                lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
+    "monad_anchor": ("ATON_MONAD_ANCHOR", "MONAD_ANCHOR", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
+                     and all(c in "0123456789abcdef" for c in v[2:].lower())),
+    "monad_anchor_from_block": ("ATON_MONAD_ANCHOR_FROM_BLOCK", "MONAD_ANCHOR_FROM_BLOCK",
+                                lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0),
     "receipt_contract": ("ATON_RECEIPT_CONTRACT", "RECEIPT_CONTRACT", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
                          and all(c in "0123456789abcdef" for c in v[2:].lower())),
     "receipt_poster": ("ATON_RECEIPT_POSTER", "RECEIPT_POSTER", lambda v: isinstance(v, str) and len(v) == 42 and v[:2] == "0x"
@@ -398,7 +425,7 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
     _write(wr_p, {"wait": keep, "updated_at": at})
     return fails
 
-def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs):
+def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs, monad=None):
     bad = _settings(repo)
     if bad:
         print("STOP: " + bad + "; nothing written", file=out); return 5
@@ -549,6 +576,33 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
         rfails = _base_ranges(d, bevs, last if latest is not None else rows[-1]["height"], anchor, at)
         _append(os.path.join(d, "failures.jsonl"), rfails)
     _append(os.path.join(d, "base_anchors.jsonl"), bevs)
+    # v7: the Monad leg, read from Monad itself as Base is; each anchor a receipts.jsonl line (leg monad)
+    mnote, mevs = "", []
+    if MONAD_ANCHOR is not None:
+        mcur_p = os.path.join(d, "monad_cursor.json")
+        mevs, mfails, mdone, mnote = read_base(monad_rpcs() if monad is None else monad, (_load(mcur_p, None) or {}).get("block"), at,
+                                               addr=MONAD_ANCHOR, chain=MONAD_CHAIN, from_block=MONAD_ANCHOR_FROM_BLOCK, name="Monad")
+        _append(os.path.join(d, "monad_anchors.jsonl"), [{("monad" + k[4:] if k.startswith("base") else k): v for k, v in e.items()} for e in mevs])
+        # ANM3 (security-ops-chain; security-ops 20:02Z M2): where both legs anchored a height they must name the same
+        # checkpoint id and Notary tx; a mismatch is a 'compare' failure and NO Monad receipt; a receipt says if compared
+        bled = {}
+        bp = os.path.join(d, "base_anchors.jsonl")
+        if os.path.exists(bp):
+            with open(bp) as fh:
+                for l in fh:
+                    if l.strip(): x = json.loads(l); bled[x["height"]] = x
+        mrows = []
+        for e in mevs:
+            b = bled.get(e["height"])
+            if b is not None and (b.get("base_checkpoint_id"), b.get("aton_notary_tx")) != (e["base_checkpoint_id"], e["aton_notary_tx"]):
+                mfails.append({"height": e["height"], "leg": "compare", "reason": "Monad names %s / %s, Base %s / %s" % (
+                    e["base_checkpoint_id"], e["aton_notary_tx"], b.get("base_checkpoint_id"), b.get("aton_notary_tx")),
+                    "monad_anchor_tx": e["base_anchor_tx"], "seen_at": at}); continue
+            mrows.append({"height": e["height"], "monad_anchor_tx": e["base_anchor_tx"], "monad_block": e["base_block"],
+                          "compared": b is not None, "filled_at": at, "leg": "monad"})
+        _append(os.path.join(d, "receipts.jsonl"), mrows)
+        _append(os.path.join(d, "failures.jsonl"), mfails)
+        if mdone is not None: _write(mcur_p, {"block": mdone})
     # v6.6: the third receipt, each matched against the Base anchors read from Base (the ledger + this run's)
     rcur_p = os.path.join(d, "receipt_cursor.json"); rnote, revs = "", []
     if RECEIPT_CONTRACT is not None:
@@ -575,7 +629,7 @@ def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAG
     if latest is not None or rows: _write(cur_p, {"height": last if latest is not None else rows[-1]["height"]})
     print("recorded %d checkpoint(s) up to %s, %d late from re-read gaps, %d receipt(s) filled, %d pending, %d new gap(s), %d gap(s) open, %d Base anchor(s) read%s" %
           (len(rows), rows[-1]["height"] if rows else (latest or {}).get("height"), len(late_rows), len(filled), len(set(still)), len(gaps), len(kept),
-           len(bevs), bnote + ("; %d ATON receipt(s)" % len(revs) if RECEIPT_CONTRACT is not None else "") + rnote), file=out)
+           len(bevs), bnote + ("; %d Monad anchor(s)%s" % (len(mevs), mnote) if MONAD_ANCHOR is not None else "") + ("; %d ATON receipt(s)" % len(revs) if RECEIPT_CONTRACT is not None else "") + rnote), file=out)
     return 0
 
 def _age_s(stamp, at):

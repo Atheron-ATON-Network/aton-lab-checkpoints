@@ -18,7 +18,7 @@ CHAIN_ID = 28667
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CID = re.compile(r"b[a-z2-7]{58,}")  # CIDv1, base32 lower ('bafy...')
 PLACEHOLDERS = ("pending", "not anchored yet")
-RECEIPTS = ("notary_tx", "base_anchor_tx", "base_block", "aton_receipt_tx")  # v6.6: the third, AtonAnchorReceipt on 28667
+RECEIPTS = ("notary_tx", "base_anchor_tx", "base_block", "aton_receipt_tx", "monad_anchor_tx", "monad_block")  # v6.6: the third, AtonAnchorReceipt on 28667
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
