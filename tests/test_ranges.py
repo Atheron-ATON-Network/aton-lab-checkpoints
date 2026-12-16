@@ -120,6 +120,27 @@ class T(unittest.TestCase):
         self.assertEqual(sorted(self.base_receipts()), [100] + list(range(105, 111)))
         self.assertIsNone(self.read("failures.jsonl"))
 
+    def test_the_span_a_narrower_range_skips_is_written_down(self):
+        # the reviewer 02:25Z LOW-CK1: heights from the ledger's start to the explorer's start - 1 get no receipt; write
+        # each such span to base_gaps.jsonl so a wrong explorer 'from' can never hide a gap
+        self.ledger(100, 110)
+        self.go(Ex(range(1, 131), [(91, 100), (105, 110)]))
+        g = self.read("base_gaps.jsonl")
+        self.assertIsNotNone(g, "no base_gaps.jsonl")
+        self.assertEqual([(x["from"], x["to"], x["anchor"]) for x in g], [(101, 104, 110)])
+
+    def test_a_range_filled_before_v6_11_gets_its_gap_span_once(self):
+        self.ledger(100, 110)
+        with open(os.path.join(self.c, "base_ranges.json"), "w") as fh: json.dump({"wait": [], "narrow_requeued": True}, fh)
+        with open(os.path.join(self.c, "failures.jsonl"), "w") as fh:
+            fh.write(json.dumps({"height": 110, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger 101): {}", "seen_at": "x"}) + "\n")
+        with open(os.path.join(self.c, "receipts.jsonl"), "w") as fh:
+            for h in range(105, 111): fh.write(json.dumps({"height": h, "base_anchor_tx": TX(110), "base_block": BLK(110), "leg": "base"}) + "\n")
+        ex = Ex(range(1, 131), [(91, 100), (105, 110)])
+        self.go(ex); self.go(ex)
+        self.assertEqual([(x["from"], x["to"]) for x in self.read("base_gaps.jsonl") or []], [(101, 104)])
+        self.assertEqual(sorted(self.base_receipts()), list(range(105, 111)), "no receipt twice")
+
     def test_the_ranges_refused_before_are_requeued_once(self):
         self.ledger(100, 110)
         with open(os.path.join(self.c, "base_ranges.json"), "w") as fh: json.dump({"wait": [], "updated_at": "x"}, fh)
