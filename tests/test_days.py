@@ -73,5 +73,23 @@ class T(unittest.TestCase):
         self.assertEqual(r[104]["base_anchor_tx"], "not anchored yet")
         self.assertTrue(os.path.exists(os.path.join(self.c, "days_filled.json")))
 
+    def test_the_monad_link_is_pinned_by_chain_id_not_the_environment(self):
+        # security-ops 16:49Z L1/L2: a published link base cannot be steered by whoever runs it; Monad mainnet is chain 143
+        self.assertEqual(record.TX_URL_BY_CHAIN[143], "https://monadscan.com/tx/")
+        self.assertEqual(record.MONAD_TX_URL, record.TX_URL_BY_CHAIN[int(record.MONAD_CHAIN, 16)])
+        import importlib
+        os.environ["ATON_MONAD_TX_URL"] = "https://evil.example/tx/"
+        try:
+            r2 = importlib.reload(record)
+            self.assertEqual(r2.MONAD_TX_URL, "https://monadscan.com/tx/")
+        finally:
+            os.environ.pop("ATON_MONAD_TX_URL", None); importlib.reload(record)
+
+    def test_newest_gives_a_placeholder_alone(self):
+        # security-ops 16:49Z: _newest must not glue a link base onto a placeholder
+        with open(os.path.join(self.c, "monad_anchors.jsonl"), "w") as fh:
+            fh.write(json.dumps({"height": 5, "monad_anchor_tx": "not anchored yet", "monad_block": "not anchored yet"}) + "\n")
+        self.assertEqual(record._newest(self.c, "monad_anchors.jsonl", "monad_anchor_tx", "https://monadscan.com/tx/")["link"], "not anchored yet")
+
 if __name__ == "__main__":
     unittest.main()

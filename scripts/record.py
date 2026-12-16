@@ -36,7 +36,8 @@ BASE_FROM = int(os.environ["ATON_BASE_FROM"]) if os.environ.get("ATON_BASE_FROM"
 NOT_YET = "not anchored yet"
 # v7.1: each leg's public link in the day files (the coordinator 16 Dec 16:40Z (A))
 BASE_TX_URL, NOTARY_TX_URL = "https://basescan.org/tx/", "https://explorer.aton-chain.com/lab/tx/"
-MONAD_TX_URL = os.environ.get("ATON_MONAD_TX_URL", "https://monadscan.com/tx/")
+# each chain's public tx page, PINNED in code by chain id (security-ops 16:49Z L1/L2: never steered by the runner's env)
+TX_URL_BY_CHAIN = {8453: "https://basescan.org/tx/", 143: "https://monadscan.com/tx/"}
 MONAD_FIELDS = ("monad_anchor_tx", "monad_block", "monad_covered_by", "monad_link")
 PENDING_MARK = "\x00pending"  # a leg kept pending whatever its start (a does_not_verify read, or an unread answer)
 MAX_PAGES = 30
@@ -55,7 +56,8 @@ BASE_CHAIN = "0x2105"  # 8453
 MONAD_ANCHOR = os.environ.get("ATON_MONAD_ANCHOR", "").strip().lower() or None
 MONAD_ANCHOR_FROM_BLOCK = int(os.environ["ATON_MONAD_ANCHOR_FROM_BLOCK"]) if os.environ.get("ATON_MONAD_ANCHOR_FROM_BLOCK") else None
 MONAD_RPCS = [u.strip() for u in os.environ.get("ATON_MONAD_RPCS", "https://rpc2.monad.xyz,https://infra.originstake.com/monad/evm,https://monad-mainnet.drpc.org,https://rpc.ankr.com/monad_mainnet,https://rpc3.monad.xyz,https://rpc.monad.xyz").split(",") if u.strip()]
-MONAD_CHAIN = "0x8f"  # 143
+MONAD_CHAIN = "0x8f"  # 143, Monad mainnet: the chain the Monad key (MK1) posts to
+MONAD_TX_URL = TX_URL_BY_CHAIN[int(MONAD_CHAIN, 16)]
 # eth_getLogs caps, probed 15 Dec 19:1xZ / 22:4xZ; the agreeing pair is always two OPERATORS (security-ops 20:02Z M1):
 # monad.xyz, originstake.com, drpc.org, ankr.com
 MONAD_RPC_SPAN = {"https://rpc2.monad.xyz": 10000, "https://rpc3.monad.xyz": 1000, "https://infra.originstake.com/monad/evm": 1000}
@@ -406,7 +408,8 @@ def _newest(d, ledger, at_tx, url):
             if l.strip(): last = json.loads(l)
     if not last: return NOT_YET
     tx = last.get(at_tx)
-    return {"height": last["height"], "tx": tx, "block": last.get(at_tx.replace("anchor_tx", "block")), "link": url + tx}
+    return {"height": last["height"], "tx": tx, "block": last.get(at_tx.replace("anchor_tx", "block")),
+            "link": url + tx if _is_tx(tx) else tx}  # a placeholder alone, never glued to a link base
 
 def _day(r):
     t = r.get("recorded_time")
