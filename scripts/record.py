@@ -391,7 +391,15 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
                 if l.strip(): e = json.loads(l); ledger[e["height"]] = e
     for e in bevs: ledger[e["height"]] = e
     state = _load(wr_p, None)
-    wait = sorted(set((state or {}).get("wait", []) if state is not None else ledger) | {e["height"] for e in bevs})
+    wait = set((state or {}).get("wait", []) if state is not None else ledger) | {e["height"] for e in bevs}
+    requeued = (state or {}).get("narrow_requeued") or state is None
+    if not requeued:  # v6.10, once: the ranges refused before narrower ranges were taken
+        fp = os.path.join(d, "failures.jsonl")
+        if os.path.exists(fp):
+            with open(fp) as fh:
+                wait |= {x["height"] for x in (json.loads(l) for l in fh if l.strip())
+                         if x.get("leg") == "base" and str(x.get("reason", "")).startswith("the explorer's Base range")}
+    wait = sorted(wait)
     have = set()
     if os.path.exists(rp):
         with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
@@ -407,8 +415,12 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
         prev = max((h for h in heights if h < top), default=None)
         ef = b.get("from")
         f = top if prev is None else prev + 1  # the start by the ledger alone
+        # v6.10 (16 Dec): a range starting ABOVE the ledger's start is a smaller claim (early anchors skipped heights) and
+        # is filled from the explorer's start; one starting BELOW it is a failure, never an over-claim
+        narrow = prev is not None and isinstance(ef, int) and not isinstance(ef, bool) and f < ef <= top
         ok = (b.get("to") == top and str(b.get("tx", "")).lower() == e["base_anchor_tx"] and b.get("block") == e["base_block"]
-              and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f))
+              and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f or narrow))
+        if narrow: f = ef
         if ok:
             mid = ((anchor((f + top) // 2) or {}).get("base") or {})
             if mid.get("status") != "verified": keep.append(top); continue
@@ -422,7 +434,7 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
                 out.append({"height": h, "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"], "base_root": e["base_checkpoint_id"],
                             "base_range": [f, top], "filled_at": at, "leg": "base"}); have.add(h)
     _append(rp, out)
-    _write(wr_p, {"wait": keep, "updated_at": at})
+    _write(wr_p, {"wait": keep, "updated_at": at, "narrow_requeued": True})
     return fails
 
 def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs, monad=None):
