@@ -65,14 +65,26 @@ BASE_RPC_SPAN = {"https://base-rpc.publicnode.com": 10000, "https://base.public.
 RANGES_A_RUN = 20  # v6.8: Base anchors whose range is filled a run (2 explorer reads each); the rest wait (base_ranges.json)
 BASE_EVENTS = 400  # no new window once this many events are read (one idOf call each): ~80 a run land at ~320 checkpoints/h
 
-def _get(url, body=None):
+RETRY_WAITS = (2, 4, 8)  # v6.4 (the coordinator 15:12Z): a 5xx or a dropped connection is retried 3 times, 14 s at most,
+# on the run's few reads only (fetch, page); anchor() and the Base RPC stay single-shot (the reviewer 17:25Z HIGH)
+SLEEP = None  # time.sleep; the tests put their own
+
+def _get(url, body=None, retry=False):
+    import time
     h = {"user-agent": "aton-lab-checkpoints"}
     if body is not None: h["content-type"] = "application/json"
-    with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h), timeout=30) as r:
-        return json.load(r)
+    for wait in (RETRY_WAITS if retry else ()) + (None,):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h), timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or wait is None: raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if wait is None: raise
+        (SLEEP or time.sleep)(wait)
 
 def fetch():
-    return _get(RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "aton_status", "params": []}).encode())["result"]
+    return _get(RPC, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "aton_status", "params": []}).encode(), retry=True)["result"]
 
 def anchor(h, sleep=None):
     """chain-explorer #68: /v1/checkpoints/<h>/anchor, the notary proof VERIFIED by the explorer; None before it exists.
@@ -250,7 +262,7 @@ def read_base(rpcs, cursor, at, addr=None, chain=None, from_block=None, name="Ba
 def page(before, limit):
     q = {"limit": limit}
     if before is not None: q["before"] = before
-    return _get(API + "/v1/checkpoints?" + urllib.parse.urlencode(q))["items"]
+    return _get(API + "/v1/checkpoints?" + urllib.parse.urlencode(q), retry=True)["items"]
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
