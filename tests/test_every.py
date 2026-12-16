@@ -177,7 +177,9 @@ class T(unittest.TestCase):
         self.run_with(status(101), Explorer(range(1, 102), anchors={101: {"height": 101, "status": "anchored", "notary_tx": tx, "anchored_at": 2}}))
         self.assertEqual([(x["height"], x["notary_tx"]) for x in self.read("receipts.jsonl")], [(101, tx)])
         self.assertEqual(len(self.read("failures.jsonl")), 1)
-        self.assertEqual(self.lines()[0]["notary_tx"], "pending", "the history line is never rewritten")
+        # v7.1 (the coordinator 16 Dec 16:40Z (A)): the day-file line is now FILLED IN PLACE when the receipt lands;
+        # receipts.jsonl stays the append-only log (and git keeps the earlier line)
+        self.assertEqual(self.lines()[0]["notary_tx"], "0x" + "ef" * 32, "the landed receipt is folded into the day line")
     def test_does_not_verify_past_48_hours_is_written_final(self):
         record.BASE_FROM = None
         self.seed(100)
