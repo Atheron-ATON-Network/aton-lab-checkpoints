@@ -111,5 +111,25 @@ class T(unittest.TestCase):
         self.assertEqual(got[115229], (TX(115411), BLK(115411))); self.assertEqual(got[115228], (TX(115228), BLK(115228)))
         self.assertEqual(sorted(h for h in got if h > 115228), list(range(115229, 115412)))
 
+    def test_a_narrower_range_fills_from_the_explorers_start_never_lower(self):
+        # 16 Dec: early anchors' explorer ranges start ABOVE the ledger's start (the poster skipped heights); those are a
+        # smaller claim, so [from, to] is filled; a start below the ledger's is still a failure (no over-claim)
+        self.ledger(100, 110)
+        rc, o = self.go(Ex(range(1, 131), [(91, 100), (105, 110)]))
+        self.assertEqual(rc, 0, o)
+        self.assertEqual(sorted(self.base_receipts()), [100] + list(range(105, 111)))
+        self.assertIsNone(self.read("failures.jsonl"))
+
+    def test_the_ranges_refused_before_are_requeued_once(self):
+        self.ledger(100, 110)
+        with open(os.path.join(self.c, "base_ranges.json"), "w") as fh: json.dump({"wait": [], "updated_at": "x"}, fh)
+        with open(os.path.join(self.c, "failures.jsonl"), "w") as fh:
+            fh.write(json.dumps({"height": 110, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger 101): {}", "seen_at": "x"}) + "\n")
+        ex = Ex(range(1, 131), [(91, 100), (105, 110)])
+        self.go(ex)
+        self.assertEqual(sorted(self.base_receipts()), list(range(105, 111)))
+        self.go(ex)  # once: not requeued again
+        self.assertEqual(ex.asked.count(110), 1)
+
 if __name__ == "__main__":
     unittest.main()
