@@ -93935,3 +93935,43 @@
 {"base_anchor_tx": "0x4c93fe7620a77943deee7da7dc70b881bf59c76da8b2b31ef60acf17066939ca", "base_block": 71719530, "base_range": [147112, 147388], "base_root": "0x8d57c54508168ac22132fcfca032b89e3064820597c08526d00b7c74546483a6", "filled_at": "2026-12-17T19:33:17Z", "height": 147385, "leg": "base"}
 {"base_anchor_tx": "0x4c93fe7620a77943deee7da7dc70b881bf59c76da8b2b31ef60acf17066939ca", "base_block": 71719530, "base_range": [147112, 147388], "base_root": "0x8d57c54508168ac22132fcfca032b89e3064820597c08526d00b7c74546483a6", "filled_at": "2026-12-17T19:33:17Z", "height": 147386, "leg": "base"}
 {"base_anchor_tx": "0x4c93fe7620a77943deee7da7dc70b881bf59c76da8b2b31ef60acf17066939ca", "base_block": 71719530, "base_range": [147112, 147388], "base_root": "0x8d57c54508168ac22132fcfca032b89e3064820597c08526d00b7c74546483a6", "filled_at": "2026-12-17T19:33:17Z", "height": 147387, "leg": "base"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147625, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147626, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147627, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147628, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147629, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147630, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147631, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147632, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147633, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147634, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147635, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147636, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147637, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147638, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147639, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147640, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147641, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147642, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147643, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147644, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147645, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147646, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147647, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147648, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147649, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147650, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147651, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147652, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147653, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147654, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147655, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147656, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147657, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147658, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147659, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147660, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147661, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147662, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147663, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
+{"filled_at": "2026-12-17T19:47:26Z", "height": 147664, "notary_tx": "0x7b75adbb193cd7b176562d43eadbd88b95b2718577e0caf1eb33f3ffe5a20410"}
