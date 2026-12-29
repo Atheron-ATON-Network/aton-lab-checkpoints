@@ -474,7 +474,8 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
     for e in bevs: ledger[e["height"]] = e
     state = _load(wr_p, None)
     wait = set((state or {}).get("wait", []) if state is not None else ledger) | {e["height"] for e in bevs}
-    requeued = (state or {}).get("narrow_requeued") or state is None
+    # once each: v6.10's narrower ranges, then v6.11's gap spans for ranges already filled (receipts are never written twice)
+    requeued = state is None or ((state or {}).get("narrow_requeued") and (state or {}).get("gaps_requeued"))
     if not requeued:  # v6.10, once: the ranges refused before narrower ranges were taken
         fp = os.path.join(d, "failures.jsonl")
         if os.path.exists(fp):
@@ -485,7 +486,7 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
     have = set()
     if os.path.exists(rp):
         with open(rp) as fh: have = {r["height"] for r in (json.loads(l) for l in fh if l.strip()) if r.get("leg") == "base"}
-    out, fails, keep, done = [], [], [], 0
+    out, fails, keep, done, gaps_out = [], [], [], 0, []
     heights = sorted(ledger)
     for top in wait:
         e = ledger.get(top)
@@ -502,6 +503,7 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
         narrow = prev is not None and isinstance(ef, int) and not isinstance(ef, bool) and f < ef <= top
         ok = (b.get("to") == top and str(b.get("tx", "")).lower() == e["base_anchor_tx"] and b.get("block") == e["base_block"]
               and str(b.get("base_root", "")).lower() == e.get("base_checkpoint_id") and (prev is None or ef == f or narrow))
+        skipped = (top if prev is None else prev + 1, ef - 1) if narrow else None
         if narrow: f = ef
         if ok:
             mid = ((anchor((f + top) // 2) or {}).get("base") or {})
@@ -511,12 +513,16 @@ def _base_ranges(d, bevs, newest_h, anchor, at):
             fails.append({"height": top, "leg": "base", "reason": "the explorer's Base range does not equal the anchor read from Base (start by the ledger %s): %s"
                           % (f, json.dumps({k: b.get(k) for k in ("from", "to", "tx", "block", "base_root")})), "seen_at": at})
             continue
+        if skipped:  # the reviewer 02:25Z LOW-CK1: the heights a narrower range leaves out are written down, never hidden
+            gaps_out.append({"from": skipped[0], "to": skipped[1], "anchor": top, "base_anchor_tx": e["base_anchor_tx"],
+                             "reason": "the explorer's verified range starts at %d, above the ledger's %d: no Base receipt" % (f, skipped[0]), "seen_at": at})
         for h in range(f, top + 1):
             if h not in have:
                 out.append({"height": h, "base_anchor_tx": e["base_anchor_tx"], "base_block": e["base_block"], "base_root": e["base_checkpoint_id"],
                             "base_range": [f, top], "filled_at": at, "leg": "base"}); have.add(h)
     _append(rp, out)
-    _write(wr_p, {"wait": keep, "updated_at": at, "narrow_requeued": True})
+    _append(os.path.join(d, "base_gaps.jsonl"), gaps_out)
+    _write(wr_p, {"wait": keep, "updated_at": at, "narrow_requeued": True, "gaps_requeued": True})
     return fails
 
 def run(repo, fetch=fetch, now=now, out=sys.stdout, page=page, max_pages=MAX_PAGES, anchor=anchor, base=None, lab_logs=lab_logs, monad=None):
